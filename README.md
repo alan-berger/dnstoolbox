@@ -5,7 +5,7 @@
 [![Maintained](https://img.shields.io/badge/maintained-yes-green.svg)](https://github.com/alan-berger/dnstoolbox/commits/main)
 ![Checks](https://img.shields.io/badge/checks-MX%20%7C%20SPF%20%7C%20DKIM%20%7C%20DMARC%20%7C%20MTA--STS%20%7C%20DNSSEC%20%7C%20DANE%20%7C%20CAA%20%7C%20BIMI-blue)
 
-`check_dns.py` is a single-file Python tool that audits a domain's email-related DNS records and security policies, then reports each finding as **pass / warning / fail** with a one-sentence summary and actionable fix steps. It is designed to be run from the command line, on a cron schedule, or piped into a static HTML report.
+`check_dns.py` is a single-file Python tool that audits a domain's email-related DNS records and security policies, then reports each finding as **pass / warning / fail** (or **unverified** when a DNS lookup fails) with a one-sentence summary and actionable fix steps. It is designed to be run from the command line, on a cron schedule, or piped into a static HTML report.
 
 It checks: **MX**, **SPF**, **DKIM**, **DMARC**, **MTA-STS**, **DNSSEC**, **DANE**, **CAA**, and **BIMI**.
 
@@ -14,7 +14,7 @@ It checks: **MX**, **SPF**, **DKIM**, **DMARC**, **MTA-STS**, **DNSSEC**, **DANE
 ## Features
 
 - Nine independent checks covering inbound MX, outbound authentication (SPF/DKIM/DMARC), transport security (MTA-STS, DNSSEC, DANE), certificate-issuance restrictions (CAA), and brand indicators (BIMI).
-- Three-state output (pass / warning / fail) with a colour-coded terminal view and a self-contained HTML report (no external CSS, no JavaScript, no PHP — open it directly in a browser).
+- Pass / warning / fail output, plus **unverified** for checks that could not be completed because a lookup returned SERVFAIL or timed out, with a colour-coded terminal view and a self-contained HTML report (no external CSS, no JavaScript, no PHP — open it directly in a browser).
 - Every non-pass result includes concrete remediation steps citing the relevant RFC and example DNS records.
 - **Provider-aware DANE checking.** Remediation depends on who operates the zone the TLSA record must live in, so a domain on Microsoft 365 or Google Workspace is told what it can actually do rather than being handed TLSA publication steps it cannot use. See [DANE checking](#dane-checking).
 - Optional state tracking with **two-strike degradation alerting** via [ntfy](https://ntfy.sh) — alerts fire only after a problem is confirmed over two consecutive runs, eliminating false positives from transient resolver hiccups. Recovery notifications fire immediately on the first green result.
@@ -177,6 +177,7 @@ State is persisted in a JSON file keyed by domain. On each run, every delivery-c
 - **Degradation** (green → amber/red): alert fires **only after two consecutive non-green runs** originating from a green state. This eliminates false positives from transient DNS resolution issues. Repeated alerts within the same episode are suppressed.
 - **Warn-to-fail** transitions (amber → red within an ongoing non-green episode): no new alert. The episode is already known.
 - **Recovery** (any non-green → green): alert fires immediately on the first green result.
+- **Unverified** (a lookup returned SERVFAIL/REFUSED or timed out): the run continues and the check is shown as UNVERIFIED, but it is **ignored by state tracking**. It neither counts toward a degradation nor ends an episode, so a resolver hiccup never produces an alert. NXDOMAIN and NODATA remain authoritative "record absent" answers and are graded normally.
 
 If no `--ntfy-url` is given, state is still tracked but no alerts are sent.
 
@@ -211,6 +212,8 @@ The DANE check now grades some situations differently, so **delete `check_dns_st
 - A hosted MX with no available DANE option now reports WARNING rather than FAIL, unless `--dane-strict` is set.
 - A domain with partial TLSA coverage across its MX hosts now reports FAIL where it previously passed on the strength of the primary alone.
 
+DNS lookup failures also changed: a lookup that times out was previously graded as a missing record, and a SERVFAIL aborted the run. Both are now reported as UNVERIFIED. This needs no state reset, since unverified results are never written to state.
+
 Carrying the old state forward is harmless for reporting, but the stored `notified` flag from a previous episode can suppress the alert on the next genuine degradation.
 
 ## Requirements
@@ -236,7 +239,7 @@ The script is a single file by design — easy to read, audit, and drop into any
 
 ## Contributing
 
-Issues and pull requests welcome. If you're adding a check, follow the existing 4-tuple return convention (`records, status, summary, suggestions`) so it integrates with the renderers and state tracking without changes.
+Issues and pull requests welcome. If you're adding a check, follow the existing 4-tuple return convention (`records, status, summary, suggestions`) so it integrates with the renderers and state tracking without changes. Query DNS through `get_dns_records()`: it returns `[]` only for an authoritative absence and raises `DnsVerificationError` when the lookup fails. Let that exception propagate, since `main()` grades it as unverified. Don't swallow it in a broad `except Exception`, which would turn a resolver fault into a FAIL.
 
 Adding a mail provider to the DANE table is a small, self-contained change: add an entry to `_MAIL_PROVIDERS` with the MX suffixes and, if their inbound DANE posture is genuinely known, the appropriate `inbound_dane` value and guidance. If it is not known, leave `inbound_dane` as `'unknown'` with empty guidance — the report will still name the provider, and the runtime DNSSEC probe supplies the rest. Please don't assert a vendor posture without a source.
 
