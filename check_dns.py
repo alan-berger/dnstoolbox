@@ -38,22 +38,30 @@ import requests
 GREEN  = "\033[92m"
 YELLOW = "\033[93m"
 RED    = "\033[91m"
+BLUE   = "\033[94m"   # 'unknown' status: the check could not be completed
 CYAN   = "\033[96m"   # used exclusively for suggestion lines
 RESET  = "\033[0m"
 
-_STATUS_ANSI    = {'ok': GREEN, 'warn': YELLOW, 'missing': RED}
-_STATUS_SYMBOL  = {'ok': '✓',   'warn': '⚠',   'missing': '✗'}
-_STATUS_LABEL   = {'ok': 'PASS', 'warn': 'WARNING', 'missing': 'FAIL'}
-_STATUS_COLOUR  = {'ok': 'green', 'warn': 'amber', 'missing': 'red'}
+# Statuses:
+#   ok       — checked and correctly configured
+#   warn     — checked; present but suboptimal
+#   missing  — checked; absent or critically misconfigured
+#   unknown  — could NOT be checked (resolver SERVFAIL / timeout). This says
+#              nothing about the domain's configuration, so it is excluded from
+#              state tracking and never triggers a degradation or recovery alert.
+_STATUS_ANSI    = {'ok': GREEN, 'warn': YELLOW, 'missing': RED, 'unknown': BLUE}
+_STATUS_SYMBOL  = {'ok': '✓',   'warn': '⚠',   'missing': '✗', 'unknown': '?'}
+_STATUS_LABEL   = {'ok': 'PASS', 'warn': 'WARNING', 'missing': 'FAIL', 'unknown': 'UNVERIFIED'}
+_STATUS_COLOUR  = {'ok': 'green', 'warn': 'amber', 'missing': 'red', 'unknown': 'grey'}
 
 # ---------------------------------------------------------------------------
 # HTML colour palette (used by the self-contained HTML report renderer)
 # ---------------------------------------------------------------------------
-_HTML_TEXT       = {'ok': '#14532d', 'warn': '#78350f', 'missing': '#7f1d1d'}
-_HTML_BORDER     = {'ok': '#16a34a', 'warn': '#d97706', 'missing': '#dc2626'}
-_HTML_BG         = {'ok': '#f0fdf4', 'warn': '#fffbeb', 'missing': '#fef2f2'}
-_HTML_BADGE_BG   = {'ok': '#dcfce7', 'warn': '#fef3c7', 'missing': '#fee2e2'}
-_HTML_BADGE_TEXT = {'ok': '#15803d', 'warn': '#b45309', 'missing': '#b91c1c'}
+_HTML_TEXT       = {'ok': '#14532d', 'warn': '#78350f', 'missing': '#7f1d1d', 'unknown': '#334155'}
+_HTML_BORDER     = {'ok': '#16a34a', 'warn': '#d97706', 'missing': '#dc2626', 'unknown': '#64748b'}
+_HTML_BG         = {'ok': '#f0fdf4', 'warn': '#fffbeb', 'missing': '#fef2f2', 'unknown': '#f8fafc'}
+_HTML_BADGE_BG   = {'ok': '#dcfce7', 'warn': '#fef3c7', 'missing': '#fee2e2', 'unknown': '#e2e8f0'}
+_HTML_BADGE_TEXT = {'ok': '#15803d', 'warn': '#b45309', 'missing': '#b91c1c', 'unknown': '#475569'}
 
 # ---------------------------------------------------------------------------
 # Default DKIM selectors probed when --dkim-selectors is not supplied.
@@ -233,8 +241,9 @@ def _validate_fetch_url(url: str) -> tuple:
 DELIVERY_CRITICAL_KEYS = {'mx', 'spf', 'dkim', 'dmarc', 'mta_sts', 'dnssec', 'dane', 'caa'}
 
 # ntfy priority integers (1=min … 5=max) and emoji tags per status
-_NTFY_PRIORITY = {'warn': '3', 'missing': '4', 'ok': '2'}
-_NTFY_TAGS     = {'warn': 'warning', 'missing': 'rotating_light', 'ok': 'white_check_mark'}
+_NTFY_PRIORITY = {'warn': '3', 'missing': '4', 'ok': '2', 'unknown': '2'}
+_NTFY_TAGS     = {'warn': 'warning', 'missing': 'rotating_light', 'ok': 'white_check_mark',
+                  'unknown': 'grey_question'}
 
 # ---------------------------------------------------------------------------
 # Shared HTTP helpers
@@ -257,12 +266,66 @@ _resolver = dns.resolver.Resolver()
 _resolver.cache = None
 
 
+class DnsVerificationError(Exception):
+    """
+    A DNS lookup failed, so the record's presence could not be determined.
+
+    Distinct from an empty result: NXDOMAIN / NODATA are authoritative answers
+    meaning "no such record", whereas SERVFAIL, REFUSED and timeouts mean the
+    question went unanswered. Treating the latter as "absent" would grade a
+    resolver or upstream fault as a misconfiguration of the domain.
+    """
+
+    def __init__(self, name, record_type, reason):
+        self.name        = name
+        self.record_type = record_type
+        self.reason      = reason
+        super().__init__(
+            f"{record_type} lookup for {name} could not be verified: {reason}")
+
+
 def get_dns_records(domain, record_type):
+    """
+    Return the sanitised record values for (domain, record_type).
+
+    Returns [] only when the record is authoritatively absent (NXDOMAIN or
+    NODATA). Raises DnsVerificationError when no usable answer was obtained.
+    """
     try:
         answers = _resolver.resolve(domain, record_type)
         return [_sanitise_dns_value(rdata.to_text().strip('"')) for rdata in answers]
-    except (dns.resolver.NoAnswer, dns.resolver.NXDOMAIN, dns.exception.Timeout):
+    except (dns.resolver.NoAnswer, dns.resolver.NXDOMAIN):
         return []
+    except dns.resolver.NoNameservers as exc:
+        raise DnsVerificationError(
+            domain, record_type,
+            "no resolver returned a usable answer (SERVFAIL or REFUSED)",
+        ) from exc
+    except dns.exception.Timeout as exc:
+        raise DnsVerificationError(
+            domain, record_type, "DNS query timed out") from exc
+
+
+def _unverified_result(exc):
+    """
+    Build the (records, status, summary, suggestions) tuple for a check that
+    could not be completed because a DNS lookup failed.
+    """
+    return (
+        [str(exc)],
+        'unknown',
+        "This check could not be completed because a DNS lookup failed. "
+        "This is not evidence that the record is missing; the result is "
+        "excluded from status tracking and alerting.",
+        [
+            f"Retry later, or query another resolver to compare: "
+            f"dig {exc.record_type} {exc.name} @1.1.1.1 and @8.8.8.8",
+            "If the failure persists across resolvers, check the zone's "
+            "authoritative servers and DNSSEC chain, e.g.: "
+            f"dig +dnssec {exc.record_type} {exc.name}, then repeat with +cd. "
+            "An answer only with +cd indicates a DNSSEC validation failure.",
+        ],
+    )
 
 
 def fetch_url(url):
@@ -649,10 +712,23 @@ def check_spf(domain):
 
 def check_dkim(domain, selectors=DEFAULT_DKIM_SELECTORS):
     all_records = []
+    unverified  = []   # DnsVerificationError per selector that could not be queried
     for selector in selectors:
-        dkim_records = get_dns_records(f"{selector}._domainkey.{domain}", 'TXT')
+        try:
+            dkim_records = get_dns_records(f"{selector}._domainkey.{domain}", 'TXT')
+        except DnsVerificationError as exc:
+            # One failed probe must not void the others: most selectors in the
+            # default list are speculative, and a key found under any selector
+            # is sufficient for a pass.
+            unverified.append(exc)
+            continue
         for rec in dkim_records:
             all_records.append(f"{selector}: {rec}")
+
+    if not all_records and unverified:
+        # Nothing found, but at least one selector went unanswered, so absence
+        # cannot be concluded. Report the first failure via the shared path.
+        raise unverified[0]
 
     if not all_records:
         selector_list = ", ".join(selectors)
@@ -680,6 +756,10 @@ def check_dkim(domain, selectors=DEFAULT_DKIM_SELECTORS):
             ],
         )
 
+    all_records.extend(
+        f"note: selector lookup could not be verified ({exc.reason}): {exc.name}"
+        for exc in unverified
+    )
     return (
         all_records,
         "ok",
@@ -1107,6 +1187,10 @@ def check_dnssec(domain):
             "can be cryptographically verified.",
             [],
         )
+    except DnsVerificationError:
+        # A failed lookup is not evidence that DNSSEC is absent; let main()
+        # grade it 'unknown' rather than letting the handler below call it red.
+        raise
     except Exception as e:
         return (
             [str(e)[:100]],
@@ -1406,7 +1490,10 @@ _LEGACY_MX_SUFFIXES = {
 }
 
 # Worst-first ordering used when reducing per-host statuses to one overall status.
-_STATUS_SEVERITY = {'missing': 2, 'warn': 1, 'ok': 0}
+# 'unknown' ranks below any confirmed finding: a verified problem on one host is
+# more actionable than an unanswered lookup on another, but it outranks 'ok'
+# because a pass cannot be claimed for a host that was not checked.
+_STATUS_SEVERITY = {'missing': 3, 'warn': 2, 'unknown': 1, 'ok': 0}
 
 
 def _match_mail_provider(mx_hostname):
@@ -1863,7 +1950,28 @@ def _check_mx_host(domain, host, third_party_status, assume_self_hosted):
         'suggestions':   [],
     }
 
-    tlsa_records     = get_dns_records(f"_25._tcp.{host}", 'TLSA')
+    try:
+        tlsa_records = get_dns_records(f"_25._tcp.{host}", 'TLSA')
+    except DnsVerificationError as exc:
+        # Unverifiable for this host only; the other MX hosts are still
+        # assessed. has_tlsa is None (not False) so the aggregate does not
+        # count this host as one that lacks a TLSA record.
+        info.update(
+            has_tlsa=None,
+            tlsa_line=f"TLSA lookup at _25._tcp.<host> could not be verified: {exc.reason}",
+            status='unknown',
+            reason="TLSA lookup failed, so DANE could not be verified for this host",
+            suggestions=[
+                f"Compare resolvers: dig TLSA _25._tcp.{host} @1.1.1.1 and @8.8.8.8",
+                f"Check for a DNSSEC validation failure: dig +dnssec TLSA "
+                f"_25._tcp.{host}, then repeat with +cd. A persistent SERVFAIL "
+                "matters for delivery: under RFC 7672, where the host's address "
+                "records are DNSSEC-secure, a DANE-validating sender treats a "
+                "failed TLSA lookup as making the host unusable rather than "
+                "falling back to opportunistic TLS.",
+            ],
+        )
+        return info
     info['has_tlsa'] = bool(tlsa_records)
 
     # ---- No TLSA record ----------------------------------------------------
@@ -2028,18 +2136,52 @@ def _aggregate_dane(domain, host_infos, skipped_hosts):
         key=lambda s: _STATUS_SEVERITY[s],
     )
 
+    # Hosts whose TLSA lookup failed are reported separately: counting them
+    # as "no TLSA" would recommend publishing a record that may already exist.
+    unverified = [info['host'] for info in host_infos if info['status'] == 'unknown']
+    host_infos = [info for info in host_infos if info['status'] != 'unknown']
+
+    if not host_infos:
+        summary = (
+            f"DANE could not be verified for {domain}: the TLSA lookup failed for "
+            f"{'the MX host' if total == 1 else f'all {total} MX hosts'}. This is "
+            "not evidence that TLSA records are missing."
+        )
+        return records, status, summary, _dedupe(suggestions)
+
+    summary, suggestions = _summarise_dane_verified(
+        domain, host_infos, suggestions, partial=bool(unverified))
+    if unverified:
+        summary += (
+            f" {len(unverified)} of {total} MX hosts could not be verified because "
+            f"the TLSA lookup failed: {', '.join(unverified)}."
+        )
+    return records, status, summary, _dedupe(suggestions)
+
+
+def _summarise_dane_verified(domain, host_infos, suggestions, partial=False):
+    """
+    Summary text for the hosts whose TLSA lookup returned an answer.
+
+    partial: some other MX hosts could not be verified, so phrases such as
+    "all N MX hosts" are qualified to the hosts that were actually checked.
+    """
+    total     = len(host_infos)
+    scope     = "checked " if partial else ""
     with_tlsa = sum(1 for info in host_infos if info['has_tlsa'])
     passing   = sum(1 for info in host_infos if info['status'] == 'ok')
 
     if passing == total:
         summary = (
-            f"DANE is correctly configured on all {total} MX hosts for {domain}. "
+            f"DANE is correctly configured on all {total} {scope}MX hosts for {domain}. "
             "Certificates are pinned in DNS and match what the servers serve."
             if total > 1 else
-            "DANE is correctly configured. The mail server certificate is pinned in "
-            "DNS and validates against the live certificate."
+            (f"DANE is correctly configured on the checked MX host for {domain}. "
+             if partial else "DANE is correctly configured. ")
+            + "The mail server certificate is pinned in DNS and validates against "
+            "the live certificate."
         )
-        return records, status, summary, _dedupe(suggestions)
+        return summary, suggestions
 
     # Distinct per-host reasons, worst first, so the summary leads with the
     # finding most likely to be actionable.
@@ -2048,16 +2190,18 @@ def _aggregate_dane(domain, host_infos, skipped_hosts):
             host_infos, key=lambda i: -_STATUS_SEVERITY[i['status']])
     ])
 
-    if total == 1:
+    if total == 1 and partial:
+        summary = f"{host_infos[0]['host']}: {reasons[0]}."
+    elif total == 1:
         summary = f"{reasons[0][0].upper()}{reasons[0][1:]}."
     elif with_tlsa == 0:
         summary = (
-            f"None of the {total} MX hosts for {domain} publish TLSA records: "
+            f"None of the {total} {scope}MX hosts for {domain} publish TLSA records: "
             + "; ".join(reasons[:2]) + "."
         )
     elif with_tlsa < total:
         summary = (
-            f"DANE coverage is incomplete: {with_tlsa} of {total} MX hosts for {domain} "
+            f"DANE coverage is incomplete: {with_tlsa} of {total} {scope}MX hosts for {domain} "
             "publish TLSA records. A sender may select any MX, so mail delivered to an "
             "unpinned host falls back to opportunistic TLS and the protection is only "
             "as good as the weakest host. Per host: " + "; ".join(reasons[:3]) + "."
@@ -2069,11 +2213,11 @@ def _aggregate_dane(domain, host_infos, skipped_hosts):
         )
     else:
         summary = (
-            f"All {total} MX hosts for {domain} publish TLSA records, but not all "
+            f"All {total} {scope}MX hosts for {domain} publish TLSA records, but not all "
             "validate: " + "; ".join(reasons[:3]) + "."
         )
 
-    return records, status, summary, _dedupe(suggestions)
+    return summary, suggestions
 
 
 # ---------------------------------------------------------------------------
@@ -2794,6 +2938,12 @@ def process_state(domain, results_by_key, state, ntfy_url, now, ntfy_token=None)
       Recovery (any non-green → green):
         Notification fires immediately on the first green result.
 
+      Unverified ('unknown'):
+        The check could not be completed, which says nothing about the
+        domain. Stored status and counters are left untouched (only last_run
+        advances), so an unknown run neither counts toward a degradation nor
+        ends an episode, and no first-run baseline is recorded from it.
+
     State is updated in-place. Returns a list of human-readable strings
     describing any notifications that were sent (for terminal display).
     """
@@ -2805,6 +2955,12 @@ def process_state(domain, results_by_key, state, ntfy_url, now, ntfy_token=None)
 
         label, _, curr_status, _, _ = results_by_key[key]
         prev = state['checks'].get(key)
+
+        # ── Unverified: transparent to state tracking ─────────────────────
+        if curr_status == 'unknown':
+            if prev is not None:
+                prev['last_run'] = now
+            continue
 
         # ── First run for this check: establish baseline, no notification ──
         if prev is None:
@@ -2951,6 +3107,7 @@ body {
 .posture-ok      { background:#f0fdf4; border-color:#16a34a; color:#14532d; }
 .posture-warn    { background:#fffbeb; border-color:#d97706; color:#78350f; }
 .posture-missing { background:#fef2f2; border-color:#dc2626; color:#7f1d1d; }
+.posture-unknown { background:#f8fafc; border-color:#64748b; color:#334155; }
 .posture-counts { font-weight: 500; font-size: 0.9rem; opacity: 0.85; }
 .legend {
   display: flex; gap: 1rem; flex-wrap: wrap;
@@ -2962,6 +3119,7 @@ body {
 .dot-ok      { background: #16a34a; }
 .dot-warn    { background: #d97706; }
 .dot-missing { background: #dc2626; }
+.dot-unknown { background: #64748b; }
 .card {
   border: 1px solid;
   border-radius: 8px;
@@ -2971,6 +3129,7 @@ body {
 .card-ok      { background:#f0fdf4; border-color:#16a34a; }
 .card-warn    { background:#fffbeb; border-color:#d97706; }
 .card-missing { background:#fef2f2; border-color:#dc2626; }
+.card-unknown { background:#f8fafc; border-color:#64748b; }
 .card-header {
   display: flex; justify-content: space-between;
   align-items: center; flex-wrap: wrap; gap: 0.5rem;
@@ -2985,10 +3144,12 @@ body {
 .badge-ok      { background:#dcfce7; color:#15803d; }
 .badge-warn    { background:#fef3c7; color:#b45309; }
 .badge-missing { background:#fee2e2; color:#b91c1c; }
+.badge-unknown { background:#e2e8f0; color:#475569; }
 .summary { margin: 0.25rem 0 0.75rem 0; font-size: 0.95rem; }
 .summary-ok      { color:#14532d; }
 .summary-warn    { color:#78350f; }
 .summary-missing { color:#7f1d1d; }
+.summary-unknown { color:#334155; }
 .records {
   list-style: none; padding: 0; margin: 0 0 0.5rem 0;
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
@@ -3030,12 +3191,16 @@ body {
   .summary-ok      { color:#bbf7d0; }
   .summary-warn    { color:#fde68a; }
   .summary-missing { color:#fecaca; }
+  .summary-unknown { color:#cbd5e1; }
   .card-ok      { background:#062013; border-color:#16a34a; }
   .card-warn    { background:#201804; border-color:#d97706; }
   .card-missing { background:#220a0a; border-color:#dc2626; }
+  .card-unknown { background:#111827; border-color:#64748b; }
   .posture-ok      { background:#062013; border-color:#16a34a; color:#bbf7d0; }
   .posture-warn    { background:#201804; border-color:#d97706; color:#fde68a; }
   .posture-missing { background:#220a0a; border-color:#dc2626; color:#fecaca; }
+  .posture-unknown { background:#111827; border-color:#64748b; color:#cbd5e1; }
+  .badge-unknown { background:#1e293b; color:#cbd5e1; }
   .fix-box { background: rgba(255,255,255,0.04); }
   .fix-list { color: #d1d5db; }
   .footer, .footer a { color: #6b7280; }
@@ -3056,16 +3221,21 @@ def generate_html_report(domain, results):
     n_pass = sum(1 for s in statuses if s == 'ok')
     n_warn = sum(1 for s in statuses if s == 'warn')
     n_fail = sum(1 for s in statuses if s == 'missing')
+    n_unkn = sum(1 for s in statuses if s == 'unknown')
 
-    if n_fail == 0 and n_warn == 0:
-        posture_status = 'ok'
-        posture_msg    = 'All checks passed'
-    elif n_fail > 0:
+    if n_fail > 0:
         posture_status = 'missing'
         posture_msg    = f'{n_fail} critical issue(s) found, {n_warn} warning(s)'
-    else:
+    elif n_warn > 0:
         posture_status = 'warn'
         posture_msg    = f'{n_warn} warning(s) — no critical issues'
+    elif n_unkn > 0:
+        # Never claim "all checks passed" when some were not performed.
+        posture_status = 'unknown'
+        posture_msg    = 'No issues found, but some checks could not be completed'
+    else:
+        posture_status = 'ok'
+        posture_msg    = 'All checks passed'
 
     cards = []
     for label, records, status, summary, suggestions in results:
@@ -3125,13 +3295,14 @@ def generate_html_report(domain, results):
 
   <div class="posture posture-{posture_status}">
     <span>Overall posture: {html_lib.escape(posture_msg)}</span>
-    <span class="posture-counts">{n_pass} pass &nbsp;/&nbsp; {n_warn} warn &nbsp;/&nbsp; {n_fail} fail</span>
+    <span class="posture-counts">{n_pass} pass &nbsp;/&nbsp; {n_warn} warn &nbsp;/&nbsp; {n_fail} fail{f' &nbsp;/&nbsp; {n_unkn} unverified' if n_unkn else ''}</span>
   </div>
 
   <div class="legend">
     <div class="legend-item"><span class="legend-dot dot-ok"></span>Pass &mdash; correctly configured</div>
     <div class="legend-item"><span class="legend-dot dot-warn"></span>Warning &mdash; present but suboptimal</div>
     <div class="legend-item"><span class="legend-dot dot-missing"></span>Fail &mdash; missing or critically misconfigured</div>
+    <div class="legend-item"><span class="legend-dot dot-unknown"></span>Unverified &mdash; DNS lookup failed; not checked</div>
   </div>
 
 {cards_str}
@@ -3330,7 +3501,12 @@ def main():
     # Run all checks
     results_by_key = {}
     for label, key, check_func in checks:
-        records, status, summary, suggestions = check_func(domain)
+        # A failed DNS lookup in one check must not abort the run: state,
+        # the audit log, the healthcheck ping and the report all follow.
+        try:
+            records, status, summary, suggestions = check_func(domain)
+        except DnsVerificationError as exc:
+            records, status, summary, suggestions = _unverified_result(exc)
         results_by_key[key] = (label, records, status, summary, suggestions)
 
     now = datetime.now(timezone.utc).isoformat(timespec='seconds')
