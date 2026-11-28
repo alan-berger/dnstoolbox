@@ -710,6 +710,31 @@ def check_spf(domain):
     )
 
 
+def _parse_tag_list(record, lowercase=False):
+    """
+    Parse a DKIM/DMARC-style tag-list ('tag=value; tag=value') into a dict.
+
+    Shared by the DKIM (RFC 6376 §3.2) and DMARC (RFC 7489 §6.4) checks so
+    tags are never found by substring: 'sp=none' must not be read as 'p='.
+
+    - Multi-string TXT records arrive as 'part1" "part2' (get_dns_records()
+      strips only the outer quotes), so string boundaries are rejoined first.
+    - Values are stripped of surrounding whitespace; the first occurrence of
+      a tag wins. Insertion order is kept, so the first tag can be checked.
+    - lowercase=True folds tag names and values (DMARC's ABNF is
+      case-insensitive; DKIM key data is not, so DKIM leaves it False).
+    """
+    tags = {}
+    for part in record.replace('" "', '').split(';'):
+        name, sep, value = part.partition('=')
+        name, value = name.strip(), value.strip()
+        if lowercase:
+            name, value = name.lower(), value.lower()
+        if sep and name and name not in tags:
+            tags[name] = value
+    return tags
+
+
 def _dkim_key_state(record):
     """
     Classify a DKIM key TXT record as 'live', 'revoked' or 'invalid'.
@@ -725,13 +750,7 @@ def _dkim_key_state(record):
     are parsed as a tag-list (§3.2), never by substring, and whitespace inside
     a value is ignored (base64 may be folded).
     """
-    value = record.replace('" "', '')
-    tags  = {}
-    for part in value.split(';'):
-        name, sep, tag_value = part.partition('=')
-        name = name.strip()
-        if sep and name and name not in tags:
-            tags[name] = ''.join(tag_value.split())
+    tags = {name: ''.join(value.split()) for name, value in _parse_tag_list(record).items()}
     if 'v' in tags and tags['v'] != 'DKIM1':
         return 'invalid'
     if 'p' not in tags:
@@ -890,18 +909,50 @@ def check_dmarc(domain):
             ],
         )
 
-    record_str = " ".join(dmarc_records).lower()
+    # RFC 7489 §6.6.3: records that do not begin with v=DMARC1 are discarded;
+    # if more than one DMARC record remains, no DMARC policy applies at all.
+    parsed = [_parse_tag_list(rec, lowercase=True) for rec in dmarc_records]
+    valid  = [tags for tags in parsed
+              if tags and next(iter(tags)) == 'v' and tags['v'] == 'dmarc1']
 
-    policy = None
-    if "p=" in record_str:
-        policy = record_str.split("p=")[1].split(";")[0].strip()
+    if not valid:
+        return (
+            dmarc_records,
+            "missing",
+            f"No DMARC record found. TXT record(s) exist at _dmarc.{domain}, but "
+            "none begins with v=DMARC1, so receivers ignore them.",
+            [
+                "A DMARC record must start with v=DMARC1 as its first tag, e.g.: "
+                "v=DMARC1; p=none; rua=mailto:dmarc@yourdomain.com",
+                "Check what is published with: dig TXT _dmarc.yourdomain.com",
+            ],
+        )
 
-    aspf  = record_str.split("aspf=")[1].split(";")[0].strip()  if "aspf="  in record_str else "r"
-    adkim = record_str.split("adkim=")[1].split(";")[0].strip() if "adkim=" in record_str else "r"
+    if len(valid) > 1:
+        return (
+            dmarc_records,
+            "missing",
+            f"{len(valid)} DMARC records are published at _dmarc.{domain}. When more "
+            "than one exists, receivers apply none of them (RFC 7489 §6.6.3), so "
+            "the domain effectively has no DMARC policy.",
+            [
+                "Merge the records into a single TXT record at _dmarc.yourdomain.com "
+                "and delete the others.",
+                "Verify with: dig TXT _dmarc.yourdomain.com (exactly one answer "
+                "should begin with v=DMARC1).",
+            ],
+        )
+
+    tags   = valid[0]
+    policy = tags.get('p') or None
+    sp     = tags.get('sp')
+    aspf   = tags.get('aspf')  or 'r'
+    adkim  = tags.get('adkim') or 'r'
 
     status_msg = (
         f"Policy={policy.upper() if policy else 'MISSING'}, "
         f"ASPF={aspf.upper()}, ADKIM={adkim.upper()}"
+        + (f", SP={_sanitise_tag_value(sp).upper()}" if sp else "")
     )
     records = dmarc_records + [status_msg]
 
