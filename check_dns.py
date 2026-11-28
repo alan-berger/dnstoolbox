@@ -284,6 +284,25 @@ class DnsVerificationError(Exception):
             f"{record_type} lookup for {name} could not be verified: {reason}")
 
 
+def _rdata_value(rdata):
+    """
+    Text value of one resource record.
+
+    TXT records are returned as their character-strings concatenated with no
+    separator, as SPF (RFC 7208 §3.3), DKIM (RFC 6376 §3.6.2.2) and DMARC
+    require. A TXT string holds at most 255 octets, so long records (2048-bit
+    DKIM keys, long SPF records) are always split; rdata.to_text() would
+    render them as '"part1" "part2"', with presentation-format quoting and
+    escaping that is not part of the value.
+
+    Other types use rdata.to_text() unchanged (e.g. '10 mx.example.com.',
+    '0 issue "letsencrypt.org"').
+    """
+    if rdata.rdtype == dns.rdatatype.TXT:
+        return b''.join(rdata.strings).decode('utf-8', errors='replace')
+    return rdata.to_text()
+
+
 def get_dns_records(domain, record_type):
     """
     Return the sanitised record values for (domain, record_type).
@@ -293,7 +312,7 @@ def get_dns_records(domain, record_type):
     """
     try:
         answers = _resolver.resolve(domain, record_type)
-        return [_sanitise_dns_value(rdata.to_text().strip('"')) for rdata in answers]
+        return [_sanitise_dns_value(_rdata_value(rdata)) for rdata in answers]
     except (dns.resolver.NoAnswer, dns.resolver.NXDOMAIN):
         return []
     except dns.resolver.NoNameservers as exc:
@@ -717,8 +736,9 @@ def _parse_tag_list(record, lowercase=False):
     Shared by the DKIM (RFC 6376 §3.2) and DMARC (RFC 7489 §6.4) checks so
     tags are never found by substring: 'sp=none' must not be read as 'p='.
 
-    - Multi-string TXT records arrive as 'part1" "part2' (get_dns_records()
-      strips only the outer quotes), so string boundaries are rejoined first.
+    - get_dns_records() already joins multi-string TXT records. A literal
+      '" "' (the presentation-format string boundary) is still removed, as a
+      safety net for values that reach here from another source.
     - Values are stripped of surrounding whitespace; the first occurrence of
       a tag wins. Insertion order is kept, so the first tag can be checked.
     - lowercase=True folds tag names and values (DMARC's ABNF is
@@ -744,11 +764,8 @@ def _dkim_key_state(record):
     not DKIM1, is not a DKIM key record at all (typically a wildcard TXT such
     as an SPF record answering for <selector>._domainkey).
 
-    Multi-string TXT records (every 2048-bit key: one string holds at most 255
-    octets) reach here as 'part1" "part2', because get_dns_records() strips
-    only the outer quotes, so the string boundaries are rejoined first. Tags
-    are parsed as a tag-list (§3.2), never by substring, and whitespace inside
-    a value is ignored (base64 may be folded).
+    Tags are parsed as a tag-list (§3.2) by _parse_tag_list(), never by
+    substring, and whitespace inside a value is ignored (base64 may be folded).
     """
     tags = {name: ''.join(value.split()) for name, value in _parse_tag_list(record).items()}
     if 'v' in tags and tags['v'] != 'DKIM1':

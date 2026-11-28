@@ -11,6 +11,8 @@ import sys
 from pathlib import Path
 
 import dns.exception
+import dns.rdata
+import dns.rdataclass
 import dns.resolver
 import pytest
 
@@ -22,12 +24,18 @@ import check_dns  # noqa: E402
 # Fake resolver
 # ---------------------------------------------------------------------------
 
-class _Rdata:
-    def __init__(self, text):
-        self._text = text
+def _rdata(rdtype, text):
+    """
+    Build a real dnspython rdata from presentation-format text.
 
-    def to_text(self):
-        return self._text
+    TXT values are given as the record's text with each string boundary
+    written as '" "' (how dig shows a split record), so 'abc" "def' is a
+    two-string TXT record. Using real rdata, not a stub, means tests exercise
+    the same rdata.strings / to_text() code paths as live lookups.
+    """
+    if rdtype == 'TXT':
+        text = f'"{text}"'
+    return dns.rdata.from_text(dns.rdataclass.IN, rdtype, text)
 
 
 def _servfail():
@@ -45,7 +53,7 @@ def make_resolver(table):
             raise result
         if result is None:
             raise dns.resolver.NXDOMAIN()
-        return [_Rdata(r) for r in result]
+        return [_rdata(rdtype, r) for r in result]
     return resolve
 
 
