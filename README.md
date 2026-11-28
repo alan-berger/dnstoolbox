@@ -176,7 +176,8 @@ State is persisted in a JSON file keyed by domain. On each run, every delivery-c
 
 - **Degradation** (green → amber/red): alert fires **only after two consecutive non-green runs** originating from a green state. This eliminates false positives from transient DNS resolution issues. Repeated alerts within the same episode are suppressed.
 - **Warn-to-fail** transitions (amber → red within an ongoing non-green episode): no new alert. The episode is already known.
-- **Recovery** (any non-green → green): alert fires immediately on the first green result.
+- **Recovery** (any non-green → green): alert fires on the first green result, but only if a degradation alert was delivered for that episode. A non-green spell too short to alert on ends silently.
+- **Delivery failures**: an alert counts as sent only if the ntfy server accepts it (HTTP 2xx). If a degradation alert fails to send (network error, expired token, wrong topic URL), the episode is not marked as notified and the next run retries it. The terminal report lists each notification as sent, failed, or not sent (no `--ntfy-url`).
 - **Unverified** (a lookup returned SERVFAIL/REFUSED or timed out): the run continues and the check is shown as UNVERIFIED, but it is **ignored by state tracking**. It neither counts toward a degradation nor ends an episode, so a resolver hiccup never produces an alert. NXDOMAIN and NODATA remain authoritative "record absent" answers and are graded normally.
 
 If no `--ntfy-url` is given, state is still tracked but no alerts are sent.

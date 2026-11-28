@@ -184,7 +184,7 @@ def test_dane_aggregate_ok_plus_unknown_is_unknown():
 def _run_state(state, status, monkeypatch, sent_log):
     monkeypatch.setattr(
         check_dns, 'send_ntfy',
-        lambda url, title, body, status, token=None: sent_log.append(title))
+        lambda url, title, body, status, token=None: sent_log.append(title) or True)
     results = {'dane': ('DANE Record', [], status, '', [])}
     return check_dns.process_state(
         'example.com', results, state, 'https://ntfy.invalid/t', 'now')

@@ -3062,6 +3062,10 @@ def send_ntfy(url, title, body, status, token=None):
     Optionally authenticates with a Bearer token for self-hosted instances.
     Failures are printed as warnings but never raise — a notification failure
     must never abort the main script.
+
+    Returns True only if the server accepted the message (2xx). A rejected
+    request (e.g. 401 for an expired token, 404 for a wrong topic URL) is a
+    failure, not a delivery.
     """
     headers = {
         'Title':        title,
@@ -3072,7 +3076,7 @@ def send_ntfy(url, title, body, status, token=None):
     if token:
         headers['Authorization'] = f'Bearer {token}'
     try:
-        requests.post(
+        resp = requests.post(
             url,
             headers=headers,
             data=body.encode('utf-8'),
@@ -3080,6 +3084,32 @@ def send_ntfy(url, title, body, status, token=None):
         )
     except requests.RequestException as e:
         print(f"  Warning: ntfy notification failed: {e}", file=sys.stderr)
+        return False
+    if not 200 <= resp.status_code < 300:
+        print(f"  Warning: ntfy notification failed: HTTP {resp.status_code}",
+              file=sys.stderr)
+        return False
+    return True
+
+
+def _notify(ntfy_url, ntfy_token, title, body, status, note, sent):
+    """
+    Send one notification (if a URL is configured) and record the real
+    outcome in `sent` for the terminal report.
+
+    Returns True if the user has been informed of this event: delivered via
+    ntfy, or, with no --ntfy-url, reported in this run's terminal output.
+    Returns False only when a configured send failed, so the caller can
+    retry on the next run.
+    """
+    if not ntfy_url:
+        sent.append(f"{note} — not sent (no --ntfy-url set)")
+        return True
+    if send_ntfy(ntfy_url, title=title, body=body, status=status, token=ntfy_token):
+        sent.append(f"{note} — sent")
+        return True
+    sent.append(f"{note} — send FAILED (see warning above)")
+    return False
 
 
 def ping_healthcheck(url):
@@ -3102,10 +3132,13 @@ def process_state(domain, results_by_key, state, ntfy_url, now, ntfy_token=None)
       Degradation (green → amber/red):
         Notification fires only if the check has been non-green for 2 or more
         consecutive runs AND the episode originated from a green state.
-        warn → missing transitions are not re-notified.
+        warn → missing transitions are not re-notified. If a configured send
+        fails, the episode is not marked notified, so the next run retries.
 
       Recovery (any non-green → green):
-        Notification fires immediately on the first green result.
+        Notification fires on the first green result, but only if a
+        degradation alert was delivered for the episode; a non-green spell
+        too short to alert on ends silently.
 
       Unverified ('unknown'):
         The check could not be completed, which says nothing about the
@@ -3113,8 +3146,9 @@ def process_state(domain, results_by_key, state, ntfy_url, now, ntfy_token=None)
         advances), so an unknown run neither counts toward a degradation nor
         ends an episode, and no first-run baseline is recorded from it.
 
-    State is updated in-place. Returns a list of human-readable strings
-    describing any notifications that were sent (for terminal display).
+    State is updated in-place. Returns a list of human-readable strings,
+    one per notification event, each stating whether it was sent, failed,
+    or was not sent because no ntfy URL is configured (for terminal display).
     """
     sent = []
 
@@ -3147,22 +3181,19 @@ def process_state(domain, results_by_key, state, ntfy_url, now, ntfy_token=None)
 
         # ── Recovery ──────────────────────────────────────────────────────
         if curr_status == 'ok':
-            if prev_status != 'ok':
+            # Only announce a recovery the user was told needed recovering.
+            if prev_status != 'ok' and prev.get('notified'):
                 msg = (
                     f"{label} has returned to green for {domain}.\n"
                     f"Previous status: {_STATUS_COLOUR[prev_status]}"
                 )
-                if ntfy_url:
-                    send_ntfy(
-                        ntfy_url,
-                        title=f"[RECOVERED] {label} - {domain}",
-                        body=msg,
-                        status='ok',
-                        token=ntfy_token,
-                    )
-                sent.append(
-                    f"Recovery: {label} "
-                    f"({_STATUS_COLOUR[prev_status]} → green)"
+                _notify(
+                    ntfy_url, ntfy_token,
+                    title=f"[RECOVERED] {label} - {domain}",
+                    body=msg,
+                    status='ok',
+                    note=f"Recovery: {label} ({_STATUS_COLOUR[prev_status]} → green)",
+                    sent=sent,
                 )
             state['checks'][key] = {
                 'status':                    'ok',
@@ -3184,37 +3215,35 @@ def process_state(domain, results_by_key, state, ntfy_url, now, ntfy_token=None)
 
         already_notified = prev.get('notified', False)
 
-        should_notify = (
-            ntfy_url
-            and started_from_green
+        alert_due = (
+            started_from_green
             and not already_notified
             and new_consecutive >= 2
         )
 
-        if should_notify:
+        informed = False
+        if alert_due:
             colour_label = _STATUS_COLOUR[curr_status]
             msg = (
                 f"{label} has degraded from green to {colour_label} for {domain}.\n"
                 f"Confirmed on {new_consecutive} consecutive checks.\n"
                 "Review your DNS configuration."
             )
-            send_ntfy(
-                ntfy_url,
+            informed = _notify(
+                ntfy_url, ntfy_token,
                 title=f"[ALERT] {label} degraded - {domain}",
                 body=msg,
                 status=curr_status,
-                token=ntfy_token,
-            )
-            sent.append(
-                f"Degradation alert: {label} "
-                f"(green → {colour_label}, {new_consecutive} consecutive runs)"
+                note=(f"Degradation alert: {label} "
+                      f"(green → {colour_label}, {new_consecutive} consecutive runs)"),
+                sent=sent,
             )
 
         state['checks'][key] = {
             'status':                    curr_status,
             'consecutive_non_green':     new_consecutive,
             'episode_started_from_green': started_from_green,
-            'notified':                  already_notified or bool(should_notify),
+            'notified':                  already_notified or informed,
             'last_changed': now if prev_status != curr_status else prev.get('last_changed', now),
             'last_run':                  now,
         }
@@ -3710,7 +3739,7 @@ def main():
         for label, records, status, summary, suggestions in gathered:
             print_terminal_result(label, records, status, summary, suggestions)
         if notifications:
-            print(f"\n{CYAN}  Notifications sent this run:{RESET}")
+            print(f"\n{CYAN}  Notifications this run:{RESET}")
             for note in notifications:
                 print(f"  {CYAN}  → {note}{RESET}")
         print()
