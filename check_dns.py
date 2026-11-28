@@ -710,25 +710,90 @@ def check_spf(domain):
     )
 
 
+def _dkim_key_state(record):
+    """
+    Classify a DKIM key TXT record as 'live', 'revoked' or 'invalid'.
+
+    RFC 6376 §3.6.1: the p= tag is required, and an empty value means the key
+    has been revoked. A record with no p= tag, or whose v= tag is present but
+    not DKIM1, is not a DKIM key record at all (typically a wildcard TXT such
+    as an SPF record answering for <selector>._domainkey).
+
+    Multi-string TXT records (every 2048-bit key: one string holds at most 255
+    octets) reach here as 'part1" "part2', because get_dns_records() strips
+    only the outer quotes, so the string boundaries are rejoined first. Tags
+    are parsed as a tag-list (§3.2), never by substring, and whitespace inside
+    a value is ignored (base64 may be folded).
+    """
+    value = record.replace('" "', '')
+    tags  = {}
+    for part in value.split(';'):
+        name, sep, tag_value = part.partition('=')
+        name = name.strip()
+        if sep and name and name not in tags:
+            tags[name] = ''.join(tag_value.split())
+    if 'v' in tags and tags['v'] != 'DKIM1':
+        return 'invalid'
+    if 'p' not in tags:
+        return 'invalid'
+    return 'revoked' if tags['p'] == '' else 'live'
+
+
+def _has_null_mx(domain):
+    """True if the domain publishes only a null MX (RFC 7505: '0 .')."""
+    mx = get_dns_records(domain, 'MX')
+    return bool(mx) and all(r.split()[-1] == '.' for r in mx)
+
+
+_DKIM_STATE_NOTE = {
+    'live':    '',
+    'revoked': '  [revoked: empty p=]',
+    'invalid': '  [not a DKIM key record: no valid p= tag]',
+}
+
+
 def check_dkim(domain, selectors=DEFAULT_DKIM_SELECTORS):
     all_records = []
+    states      = {'live': [], 'revoked': [], 'invalid': []}   # state -> selectors
     unverified  = []   # DnsVerificationError per selector that could not be queried
     for selector in selectors:
         try:
             dkim_records = get_dns_records(f"{selector}._domainkey.{domain}", 'TXT')
         except DnsVerificationError as exc:
             # One failed probe must not void the others: most selectors in the
-            # default list are speculative, and a key found under any selector
-            # is sufficient for a pass.
+            # default list are speculative, and a live key found under any
+            # selector is sufficient for a pass.
             unverified.append(exc)
             continue
         for rec in dkim_records:
-            all_records.append(f"{selector}: {rec}")
+            state = _dkim_key_state(rec)
+            states[state].append(selector)
+            all_records.append(f"{selector}: {rec}{_DKIM_STATE_NOTE[state]}")
 
-    if not all_records and unverified:
-        # Nothing found, but at least one selector went unanswered, so absence
-        # cannot be concluded. Report the first failure via the shared path.
+    if not states['live'] and unverified:
+        # No usable key found, but at least one selector went unanswered and
+        # could hold one, so absence cannot be concluded.
         raise unverified[0]
+
+    if not states['live'] and states['revoked']:
+        return _dkim_only_revoked(domain, all_records, states['revoked'])
+
+    if not states['live'] and states['invalid']:
+        selector_list = ", ".join(_dedupe(states['invalid']))
+        return (
+            all_records,
+            "missing",
+            f"No DKIM key found. TXT records exist for {selector_list}, but none is "
+            "a valid DKIM key record (no usable p= tag); this usually means a "
+            "wildcard TXT record is answering for the _domainkey names.",
+            [
+                "Check whether a wildcard TXT record (*.yourdomain.com) is answering "
+                "for <selector>._domainkey.yourdomain.com: dig TXT "
+                f"{states['invalid'][0]}._domainkey.{domain}",
+                "Publish your DKIM public key at the selector your mail provider "
+                "signs with; a specific record takes precedence over the wildcard.",
+            ],
+        )
 
     if not all_records:
         selector_list = ", ".join(selectors)
@@ -760,12 +825,48 @@ def check_dkim(domain, selectors=DEFAULT_DKIM_SELECTORS):
         f"note: selector lookup could not be verified ({exc.reason}): {exc.name}"
         for exc in unverified
     )
+    summary = (
+        "DKIM signing key found. Outbound mail can be cryptographically signed, "
+        "allowing receivers to verify it was not tampered with in transit."
+    )
+    if states['revoked']:
+        summary += (
+            f" Revoked keys are also published for: "
+            f"{', '.join(_dedupe(states['revoked']))}."
+        )
+    return (all_records, "ok", summary, [])
+
+
+def _dkim_only_revoked(domain, all_records, revoked):
+    """Grade a domain whose DKIM selectors publish only revoked keys."""
+    selector_list = ", ".join(_dedupe(revoked))
+    if _has_null_mx(domain):
+        return (
+            all_records,
+            "ok",
+            f"DKIM keys are deliberately revoked (empty p=) for {selector_list}, and "
+            "the domain publishes a null MX (RFC 7505). This is the recommended "
+            "setup for a domain that handles no mail: receivers will treat any "
+            "message DKIM-signed as this domain as failing.",
+            [],
+        )
     return (
         all_records,
-        "ok",
-        "DKIM signing key found. Outbound mail can be cryptographically signed, "
-        "allowing receivers to verify it was not tampered with in transit.",
-        [],
+        "missing",
+        f"No usable DKIM key: the published key"
+        f"{'s are' if len(_dedupe(revoked)) > 1 else ' is'} revoked (empty p=) "
+        f"for {selector_list}. "
+        "Mail signed with a revoked key fails DKIM, so DMARC alignment on DKIM "
+        "will fail.",
+        [
+            "If the key was revoked during a rotation, publish the new public key at "
+            "the selector your mail server now signs with, and confirm the selector "
+            "from the s= tag of the DKIM-Signature: header of a delivered message.",
+            "If the selector you actually use is not in the tested list, re-run with: "
+            "check_dns.py yourdomain.com --dkim-selectors yourselector",
+            "If the domain sends no mail at all, revoked keys are correct; publish a "
+            "null MX (MX 0 .) and 'v=spf1 -all' to make that explicit.",
+        ],
     )
 
 
