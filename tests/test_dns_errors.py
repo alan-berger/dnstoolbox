@@ -122,10 +122,13 @@ def test_dane_one_host_servfail_keeps_other_host(fake_dns):
         # mx2: TLSA NXDOMAIN (authoritatively absent)
     })
     records, status, summary, suggestions = check_dns.check_dane('example.com')
-    text = '\n'.join(records)
 
-    assert 'mx1.example.com' in text and 'UNVERIFIED' in text
-    assert 'mx2.example.com' in text
+    # One header line per host, in MX preference order
+    headers = [r for r in records if r.startswith('MX ')]
+    assert len(headers) == 2
+    assert headers[0].startswith('MX 1/2: mx1.example.com — UNVERIFIED: ')
+    assert headers[1].startswith('MX 2/2: mx2.example.com — ')
+    assert 'UNVERIFIED' not in headers[1]
     # mx2's confirmed finding outranks mx1's unverified lookup
     assert status in ('warn', 'missing')
     assert '1 of 2 MX hosts could not be verified' in summary
@@ -161,7 +164,9 @@ def test_dane_aggregate_ok_plus_unknown_is_unknown():
     # A pass cannot be claimed for a host that was not checked
     assert status == 'unknown'
     assert 'checked MX host' in summary
-    assert 'mx2.example.com' in summary
+    assert summary.endswith(
+        '1 of 2 MX hosts could not be verified because the TLSA lookup '
+        'failed: mx2.example.com.')
 
 
 # ---------------------------------------------------------------------------
