@@ -238,7 +238,8 @@ def _validate_fetch_url(url: str) -> tuple:
 # notifications. BIMI is intentionally excluded as it does not affect
 # email deliverability.
 # ---------------------------------------------------------------------------
-DELIVERY_CRITICAL_KEYS = {'mx', 'spf', 'dkim', 'dmarc', 'mta_sts', 'dnssec', 'dane', 'caa'}
+DELIVERY_CRITICAL_KEYS = {'mx', 'spf', 'dkim', 'dmarc', 'mta_sts', 'dnssec', 'dane', 'caa',
+                          'cert_expiry'}
 
 # ntfy priority integers (1=min … 5=max) and emoji tags per status
 _NTFY_PRIORITY = {'warn': '3', 'missing': '4', 'ok': '2', 'unknown': '2'}
@@ -452,7 +453,34 @@ def _peer_certificate_chain(sock):
     return ders, None
 
 
+class _Unreachable(str):
+    """
+    An error message meaning the service could not be reached at all (DNS
+    resolution failure, timeout, connection refused or unroutable), as
+    opposed to a server that answered but misbehaved.
+
+    A str subclass, so callers that only display the message are unaffected;
+    the certificate expiry check uses isinstance() to grade these as
+    unverified rather than as a fault, since the usual cause is the network
+    the tool runs on (e.g. outbound port 25 blocked), not the server.
+    """
+
+
+# Per-run cache of SMTP certificate fetches, keyed by (hostname, port), so
+# the DANE and certificate expiry checks share one connection per MX host.
+# Cleared at the start of main().
+_SMTP_CERT_CACHE = {}
+
+
 def _fetch_smtp_certificate(hostname, port=25, timeout=10):
+    """Cached wrapper around _fetch_smtp_certificate_uncached()."""
+    key = (hostname.lower(), port)
+    if key not in _SMTP_CERT_CACHE:
+        _SMTP_CERT_CACHE[key] = _fetch_smtp_certificate_uncached(hostname, port, timeout)
+    return _SMTP_CERT_CACHE[key]
+
+
+def _fetch_smtp_certificate_uncached(hostname, port=25, timeout=10):
     """
     Connect to an SMTP server and retrieve the TLS certificate it presents.
 
@@ -509,12 +537,12 @@ def _fetch_smtp_certificate(hostname, port=25, timeout=10):
         return cert_der, chain_ders, chain_note, None
 
     except socket.timeout:
-        return None, [], None, (
+        return None, [], None, _Unreachable(
             f"connection to {hostname}:{port} timed out after {timeout}s — many "
-            "networks and cloud providers block outbound port 25"
+            f"networks and cloud providers block outbound port {port}"
         )
     except socket.gaierror as exc:
-        return None, [], None, f"failed to resolve {hostname}: {exc}"
+        return None, [], None, _Unreachable(f"failed to resolve {hostname}: {exc}")
     except ssl.SSLError as exc:
         return None, [], None, f"TLS handshake with {hostname}:{port} failed: {exc}"
     except smtplib.SMTPResponseException as exc:
@@ -528,8 +556,8 @@ def _fetch_smtp_certificate(hostname, port=25, timeout=10):
     except smtplib.SMTPException as exc:
         return None, [], None, f"SMTP error talking to {hostname}:{port}: {exc}"
     except OSError as exc:
-        return None, [], None, (
-            f"could not connect to {hostname}:{port}: {exc} — outbound port 25 may be "
+        return None, [], None, _Unreachable(
+            f"could not connect to {hostname}:{port}: {exc} — outbound port {port} may be "
             "blocked on this host"
         )
     except Exception as exc:
@@ -3014,6 +3042,342 @@ def check_bimi(domain):
 
 
 # ---------------------------------------------------------------------------
+# TLS certificate expiry
+#
+# Unlike the other checks, this one connects to services rather than only
+# querying DNS. It belongs here because an expired certificate breaks email
+# security policy directly: senders enforcing MTA-STS reject an MX whose
+# certificate has expired (RFC 8461 §4.3), and an expired certificate on the
+# mta-sts. policy host stops new senders fetching the policy at all.
+#
+# Certificates are read from the live service, not from disk, so a renewal
+# that succeeded but was never picked up by the serving process (no reload)
+# is caught too.
+#
+# Targets come from two places:
+#   - discovery (default): every MX host on port 25 (STARTTLS), plus
+#     mta-sts.<domain> on 443 when an MTA-STS record is published;
+#   - the operator: --cert-host and --cert-hosts-file entries, for anything
+#     discovery cannot see (submission, IMAP, web, custom ports).
+# ---------------------------------------------------------------------------
+
+# Days remaining on the leaf certificate. ACME clients typically renew with
+# 30 days left (Certbot's default), so a certificate still unrenewed at 21
+# days has missed at least one scheduled attempt: a real fault signal rather
+# than normal operation. Overridable with --cert-warn-days/--cert-critical-days.
+_CERT_WARN_DAYS     = 21
+_CERT_CRITICAL_DAYS = 10
+
+# Ports whose services negotiate TLS with SMTP STARTTLS rather than speaking
+# TLS from the first byte. Any other port defaults to implicit TLS; an
+# explicit /smtp or /tls suffix overrides the guess.
+_STARTTLS_SMTP_PORTS = {25, 587}
+_CERT_PROTOCOLS      = ('smtp', 'tls')
+
+
+def _parse_cert_target(entry):
+    """
+    Parse a certificate target 'host[:port][/protocol]' into
+    (host, port, protocol).
+
+    - port defaults to 443;
+    - protocol defaults to 'smtp' (STARTTLS) for ports 25 and 587, and to
+      'tls' (implicit TLS) for everything else;
+    - host must be a DNS hostname (validated with validate_domain()).
+
+    Raises ValueError with a message suitable for showing to the user.
+    """
+    raw = entry.strip()
+    if not raw:
+        raise ValueError("empty certificate host entry")
+
+    spec, slash, protocol = raw.partition('/')
+    protocol = protocol.strip().lower()
+    if slash and protocol not in _CERT_PROTOCOLS:
+        raise ValueError(
+            f"unknown protocol '{protocol}' in '{raw}' "
+            f"(expected one of: {', '.join(_CERT_PROTOCOLS)})"
+        )
+
+    host, colon, port_str = spec.partition(':')
+    port = 443
+    if colon:
+        try:
+            port = int(port_str)
+        except ValueError:
+            raise ValueError(f"invalid port '{port_str}' in '{raw}'") from None
+        if not 1 <= port <= 65535:
+            raise ValueError(f"port {port} out of range in '{raw}'")
+
+    try:
+        host = validate_domain(host)
+    except ValueError as exc:
+        raise ValueError(f"invalid host in '{raw}': {exc}") from None
+
+    if not protocol:
+        protocol = 'smtp' if port in _STARTTLS_SMTP_PORTS else 'tls'
+    return host, port, protocol
+
+
+def _load_cert_hosts_file(path):
+    """
+    Read certificate targets from a file: one 'host[:port][/protocol]' per
+    line. Blank lines and lines starting with '#' are ignored, as is anything
+    after a '#' on a line.
+
+    Raises ValueError naming the file and line number of the first bad entry,
+    or OSError if the file cannot be read.
+    """
+    targets = []
+    with open(path, encoding='utf-8') as fh:
+        for lineno, line in enumerate(fh, start=1):
+            entry = line.split('#', 1)[0].strip()
+            if not entry:
+                continue
+            try:
+                targets.append(_parse_cert_target(entry))
+            except ValueError as exc:
+                raise ValueError(f"{path}, line {lineno}: {exc}") from None
+    return targets
+
+
+def _fetch_tls_certificate(hostname, port=443, timeout=10):
+    """
+    Retrieve the leaf certificate presented by an implicit-TLS service.
+
+    Verification is deliberately disabled: the point is to inspect whatever
+    is actually served, including expired or self-signed certificates.
+    SNI is sent, since many servers choose the certificate by name.
+
+    Returns (cert_der, None) or (None, error). Connection-level failures are
+    returned as _Unreachable.
+    """
+    try:
+        context = ssl.create_default_context()
+        context.check_hostname = False
+        context.verify_mode    = ssl.CERT_NONE
+
+        with socket.create_connection((hostname, port), timeout=timeout) as sock:
+            with context.wrap_socket(sock, server_hostname=hostname) as ssock:
+                cert_der = ssock.getpeercert(binary_form=True)
+                if not cert_der:
+                    return None, f"{hostname}:{port} presented no certificate"
+                return cert_der, None
+    except socket.timeout:
+        return None, _Unreachable(f"connection to {hostname}:{port} timed out after {timeout}s")
+    except socket.gaierror as exc:
+        return None, _Unreachable(f"failed to resolve {hostname}: {exc}")
+    except ssl.SSLError as exc:
+        return None, f"TLS handshake with {hostname}:{port} failed: {exc}"
+    except OSError as exc:
+        return None, _Unreachable(f"could not connect to {hostname}:{port}: {exc}")
+    except Exception as exc:
+        return None, f"error fetching certificate from {hostname}:{port}: {exc}"
+
+
+def _certificate_expiry(cert_der):
+    """
+    Return (days_remaining, not_after_iso, None) for a DER certificate, or
+    (None, None, error) if it cannot be parsed.
+
+    days_remaining is negative once expired, and rounds down on the day
+    boundary: a certificate with 23 hours left reports 0, never 1, so it is
+    never described as having more time than it has.
+    """
+    try:
+        from cryptography import x509
+        cert = x509.load_der_x509_certificate(cert_der)
+        try:
+            not_after = cert.not_valid_after_utc          # cryptography >= 42
+        except AttributeError:
+            not_after = cert.not_valid_after.replace(tzinfo=timezone.utc)
+        delta = not_after - datetime.now(timezone.utc)
+        days  = int(delta.total_seconds() // 86400)
+        return days, not_after.isoformat(timespec='seconds'), None
+    except ImportError:
+        return None, None, "the 'cryptography' library is not installed"
+    except Exception as exc:
+        return None, None, f"could not parse certificate: {exc}"
+
+
+def _discover_cert_targets(domain):
+    """
+    Derive certificate targets from the domain's own DNS.
+
+    Returns (targets, notes, unverified) where targets is a list of
+    (host, port, protocol, origin) tuples, notes are lines for the report,
+    and unverified is True if a discovery lookup failed, so the target list
+    may be incomplete.
+    """
+    targets, notes, unverified = [], [], False
+
+    try:
+        for _, host in _sorted_mx_hosts(domain):
+            targets.append((host, 25, 'smtp', 'MX'))
+    except DnsVerificationError as exc:
+        notes.append(f"? MX hosts could not be discovered: {exc.reason}")
+        unverified = True
+
+    try:
+        sts = [r for r in get_dns_records(f"_mta-sts.{domain}", 'TXT')
+               if r.lower().startswith('v=stsv1')]
+        if sts:
+            targets.append((f"mta-sts.{domain}", 443, 'tls', 'MTA-STS policy host'))
+    except DnsVerificationError as exc:
+        notes.append(f"? MTA-STS policy host could not be discovered: {exc.reason}")
+        unverified = True
+
+    return targets, notes, unverified
+
+
+def _host_resolves(hostname):
+    """True if the hostname has an A or AAAA record. May raise DnsVerificationError."""
+    return bool(get_dns_records(hostname, 'A') or get_dns_records(hostname, 'AAAA'))
+
+
+def _check_cert_target(host, port, protocol, origin, warn_days, critical_days):
+    """
+    Check one certificate target.
+
+    Returns (status, line, suggestion_or_None).
+    """
+    where = f"{host}:{port}/{protocol} [{origin}]"
+
+    try:
+        resolves = _host_resolves(host)
+    except DnsVerificationError as exc:
+        return 'unknown', f"? {where} — address lookup could not be verified: {exc.reason}", None
+    if not resolves:
+        return 'warn', f"⚠ {where} — no A or AAAA record", (
+            f"{host} has no address record. If it should exist, publish one; if not, "
+            "remove it from your MX records or certificate host list."
+        )
+
+    if protocol == 'smtp':
+        cert_der, _, _, err = _fetch_smtp_certificate(host, port=port, timeout=10)
+    else:
+        cert_der, err = _fetch_tls_certificate(host, port=port, timeout=10)
+
+    if cert_der is None:
+        if isinstance(err, _Unreachable):
+            return 'unknown', f"? {where} — not reachable from this host: {err}", None
+        return 'warn', f"⚠ {where} — {err}", (
+            f"{host}:{port} answered but no certificate could be read. Check that TLS"
+            + (" (STARTTLS)" if protocol == 'smtp' else "")
+            + " is enabled, and that the protocol is right: append /smtp for "
+            "STARTTLS or /tls for implicit TLS."
+        )
+
+    days, not_after, parse_err = _certificate_expiry(cert_der)
+    if days is None:
+        return 'warn', f"⚠ {where} — {parse_err}", None
+
+    if days < 0:
+        return 'missing', (
+            f"✗ {where} — EXPIRED {abs(days)} day(s) ago (notAfter {not_after})"
+        ), (
+            f"{host} is serving an expired certificate. Renew it now, then confirm the "
+            "service was reloaded: a renewed certificate on disk is not the same as a "
+            "renewed certificate being served."
+        )
+    if days <= critical_days:
+        return 'missing', (
+            f"✗ {where} — expires in {days} day(s) (notAfter {not_after})"
+        ), (
+            f"{host} expires in {days} day(s). Check that a renewal is configured for "
+            "this certificate, that it is succeeding, and that the service reloads "
+            "after renewal."
+        )
+    if days <= warn_days:
+        return 'warn', (
+            f"⚠ {where} — expires in {days} day(s) (notAfter {not_after})"
+        ), (
+            f"{host} expires in {days} day(s). ACME clients normally renew at 30 days "
+            "remaining, so a scheduled renewal has probably already failed: check the "
+            "renewal logs."
+        )
+    return 'ok', f"✓ {where} — expires in {days} day(s) (notAfter {not_after})", None
+
+
+def check_cert_expiry(domain, extra_targets=(), discover=True,
+                      warn_days=_CERT_WARN_DAYS, critical_days=_CERT_CRITICAL_DAYS):
+    """
+    Check TLS certificate expiry for the domain's mail endpoints and any
+    operator-supplied targets.
+
+    Args:
+        domain:        The domain being checked.
+        extra_targets: (host, port, protocol) tuples from --cert-host and
+                       --cert-hosts-file.
+        discover:      Include targets derived from DNS (MX hosts on 25,
+                       mta-sts.<domain> on 443). Disabled by --no-cert-discovery.
+        warn_days, critical_days: thresholds, in days remaining.
+
+    The overall status is the worst per-target status. A target that cannot
+    be reached is 'unknown' (unverified) rather than a failure, because the
+    usual cause is the network this tool runs on, not the server.
+    """
+    records, suggestions, statuses = [], [], []
+
+    targets = []
+    if discover:
+        found, notes, unverified = _discover_cert_targets(domain)
+        targets.extend(found)
+        records.extend(notes)
+        if unverified:
+            statuses.append('unknown')
+    targets.extend((h, p, proto, 'configured') for h, p, proto in extra_targets)
+
+    seen = set()
+    for host, port, protocol, origin in targets:
+        if (host, port, protocol) in seen:
+            continue
+        seen.add((host, port, protocol))
+        status, line, suggestion = _check_cert_target(
+            host, port, protocol, origin, warn_days, critical_days)
+        statuses.append(status)
+        records.append(line)
+        if suggestion:
+            suggestions.append(suggestion)
+
+    if not seen:
+        if statuses:          # discovery failed and nothing else to check
+            return (records, 'unknown',
+                    "Certificate hosts could not be discovered because a DNS lookup "
+                    "failed, and none are configured.", [])
+        return (
+            ["No certificate hosts to check"],
+            'ok',
+            "No TLS endpoints to check: the domain has no MX hosts or MTA-STS policy "
+            "host, and none are configured.",
+            ["To monitor other services, add them with --cert-host host[:port][/protocol] "
+             "or --cert-hosts-file."],
+        )
+
+    overall = max(statuses, key=lambda s: _STATUS_SEVERITY[s])
+    unreachable = statuses.count('unknown')
+
+    if overall == 'ok':
+        summary = (f"All {len(seen)} certificate(s) are valid for more than "
+                   f"{warn_days} days.")
+    elif overall == 'unknown':
+        summary = (f"No certificate problems found, but {unreachable} endpoint(s) could "
+                   "not be checked from this host. This is not evidence of a problem; "
+                   "the result is excluded from status tracking and alerting.")
+    elif overall == 'warn':
+        summary = ("One or more certificates are approaching expiry or could not be "
+                   "read. Renewal may have stopped working.")
+    else:
+        summary = ("One or more certificates have expired or are close to expiry. "
+                   "Senders enforcing MTA-STS reject expired MX certificates, and an "
+                   "expired policy host stops new senders fetching the policy.")
+    if unreachable and overall in ('warn', 'missing'):
+        summary += f" {unreachable} endpoint(s) could not be checked from this host."
+
+    return records, overall, summary, _dedupe(suggestions)
+
+
+# ---------------------------------------------------------------------------
 # State tracking, audit logging, and notifications
 # ---------------------------------------------------------------------------
 
@@ -3507,7 +3871,7 @@ def generate_html_report(domain, results):
 
   <div class="footer">
     Generated by <a href="https://github.com/alan-berger/dnstoolbox">check_dns</a>
-    &mdash; MX &middot; SPF &middot; DKIM &middot; DMARC &middot; MTA-STS &middot; DNSSEC &middot; DANE &middot; CAA &middot; BIMI
+    &mdash; MX &middot; SPF &middot; DKIM &middot; DMARC &middot; MTA-STS &middot; DNSSEC &middot; DANE &middot; CAA &middot; TLS CERTS &middot; BIMI
   </div>
 
 </div>
@@ -3539,13 +3903,22 @@ def _parse_cas(value):
     return cas
 
 
+def _parse_cert_target_arg(value):
+    """argparse type for --cert-host."""
+    try:
+        return _parse_cert_target(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from None
+
+
 def main():
     default_state_file = str(Path(__file__).parent / 'check_dns_state.json')
 
     parser = argparse.ArgumentParser(
         description=(
             "Audit email-related DNS records and security policies for a domain. "
-            "Checks MX, SPF, DKIM, DMARC, MTA-STS, DNSSEC, DANE, CAA, and BIMI."
+            "Checks MX, SPF, DKIM, DMARC, MTA-STS, DNSSEC, DANE, CAA, TLS certificate "
+            "expiry, and BIMI."
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
@@ -3554,6 +3927,8 @@ def main():
             "  %(prog)s example.com --html > report.html\n"
             "  %(prog)s example.com --dkim-selectors google,selector1,selector2\n"
             "  %(prog)s example.com --permitted-cas letsencrypt.org,sectigo.com\n"
+            "  %(prog)s example.com --cert-host mail.example.com:587 --cert-host imap.example.com:993\n"
+            "  %(prog)s example.com --cert-hosts-file /etc/check_dns/cert-hosts.txt\n"
             "  %(prog)s example.com --ntfy-url https://ntfy.sh/your-topic\n"
             "  %(prog)s example.com --html --ntfy-url https://ntfy.sh/your-topic \\\n"
             "      --audit-log /var/log/dns_audit.jsonl \\\n"
@@ -3655,6 +4030,44 @@ def main():
         ),
     )
     parser.add_argument(
+        "--cert-host", action="append", default=[], type=_parse_cert_target_arg,
+        metavar="HOST[:PORT][/PROTO]", dest="cert_hosts",
+        help=(
+            "Also check the TLS certificate expiry of this endpoint. Repeatable. "
+            "PORT defaults to 443. PROTO is 'smtp' (STARTTLS) or 'tls' (TLS from "
+            "the first byte); it defaults to smtp for ports 25 and 587 and tls for "
+            "any other port. Examples: mail.example.com:587, imap.example.com:993, "
+            "mx.example.com:2525/smtp"
+        ),
+    )
+    parser.add_argument(
+        "--cert-hosts-file", default=None, metavar="PATH",
+        help=(
+            "File of certificate endpoints to check, one HOST[:PORT][/PROTO] per "
+            "line, in the same format as --cert-host. Blank lines and # comments "
+            "are ignored. Combined with any --cert-host entries."
+        ),
+    )
+    parser.add_argument(
+        "--no-cert-discovery", action="store_true",
+        help=(
+            "Check only the endpoints given with --cert-host/--cert-hosts-file. By "
+            "default the domain's MX hosts (port 25, STARTTLS) and, when an MTA-STS "
+            "record exists, mta-sts.<domain> (port 443) are checked as well."
+        ),
+    )
+    parser.add_argument(
+        "--cert-warn-days", type=int, default=_CERT_WARN_DAYS, metavar="N",
+        help=f"Report WARNING when a certificate has N days or fewer left. Default: {_CERT_WARN_DAYS}",
+    )
+    parser.add_argument(
+        "--cert-critical-days", type=int, default=_CERT_CRITICAL_DAYS, metavar="N",
+        help=(
+            f"Report FAIL when a certificate has N days or fewer left. Must be lower "
+            f"than --cert-warn-days. Default: {_CERT_CRITICAL_DAYS}"
+        ),
+    )
+    parser.add_argument(
         "--list-providers", action="store_true",
         help=(
             "Print the mail providers recognised by the DANE check, with their known "
@@ -3678,6 +4091,20 @@ def main():
     dkim_selectors = args.dkim_selectors
     dkim_label     = f"DKIM Record (selectors: {', '.join(dkim_selectors)})"
 
+    if not 0 <= args.cert_critical_days < args.cert_warn_days:
+        print("Error: --cert-critical-days must be at least 0 and lower than "
+              "--cert-warn-days.", file=sys.stderr)
+        sys.exit(1)
+    cert_targets = list(args.cert_hosts)
+    if args.cert_hosts_file:
+        try:
+            cert_targets.extend(_load_cert_hosts_file(args.cert_hosts_file))
+        except (OSError, ValueError) as exc:
+            print(f"Error: --cert-hosts-file: {exc}", file=sys.stderr)
+            sys.exit(1)
+
+    _SMTP_CERT_CACHE.clear()
+
     # Each entry: (display_label, state_key, check_function)
     checks = [
         ("MX Records",     "mx",      lambda d: check_mx(d)),
@@ -3693,6 +4120,13 @@ def main():
             mx_limit=max(0, args.dane_mx_limit),
         )),
         ("CAA Record",     "caa",     lambda d: check_caa(d, permitted_cas=args.permitted_cas)),
+        ("TLS Certificates", "cert_expiry", lambda d: check_cert_expiry(
+            d,
+            extra_targets=cert_targets,
+            discover=not args.no_cert_discovery,
+            warn_days=args.cert_warn_days,
+            critical_days=args.cert_critical_days,
+        )),
         ("BIMI Record",    "bimi",    lambda d: check_bimi(d)),
     ]
 

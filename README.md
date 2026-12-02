@@ -13,11 +13,12 @@ It checks: **MX**, **SPF**, **DKIM**, **DMARC**, **MTA-STS**, **DNSSEC**, **DANE
 
 ## Features
 
-- Nine independent checks covering inbound MX, outbound authentication (SPF/DKIM/DMARC), transport security (MTA-STS, DNSSEC, DANE), certificate-issuance restrictions (CAA), and brand indicators (BIMI).
+- Ten independent checks covering inbound MX, outbound authentication (SPF/DKIM/DMARC), transport security (MTA-STS, DNSSEC, DANE), certificate-issuance restrictions (CAA), TLS certificate expiry, and brand indicators (BIMI).
 - Pass / warning / fail output, plus **unverified** for checks that could not be completed because a lookup returned SERVFAIL or timed out, with a colour-coded terminal view and a self-contained HTML report (no external CSS, no JavaScript, no PHP — open it directly in a browser).
 - Every non-pass result includes concrete remediation steps citing the relevant RFC and example DNS records.
+- **TLS certificate expiry monitoring** for the domain's MX hosts and MTA-STS policy host, discovered automatically, plus any other endpoints you list (submission, IMAP, web, custom ports). See [Certificate expiry checking](#certificate-expiry-checking).
 - **Provider-aware DANE checking.** Remediation depends on who operates the zone the TLSA record must live in, so a domain on Microsoft 365 or Google Workspace is told what it can actually do rather than being handed TLSA publication steps it cannot use. See [DANE checking](#dane-checking).
-- Optional state tracking with **two-strike degradation alerting** via [ntfy](https://ntfy.sh) — alerts fire only after a problem is confirmed over two consecutive runs, eliminating false positives from transient resolver hiccups. Recovery notifications fire immediately on the first green result.
+- Optional state tracking with **two-strike degradation alerting** via [ntfy](https://ntfy.sh) — alerts fire only after a problem is confirmed over two consecutive runs, eliminating false positives from transient resolver hiccups. A recovery notification follows when an alerted problem clears.
 - Optional **JSONL audit log** appending one structured record per run for long-term analysis.
 - Optional **healthchecks.io-compatible dead man's switch** to alert if the cron job itself stops running.
 - Built-in SSRF protection on URLs extracted from DNS records (BIMI logo / VMC), domain-name input validation, DNS-value sanitisation, and per-record size caps.
@@ -34,6 +35,7 @@ It checks: **MX**, **SPF**, **DKIM**, **DMARC**, **MTA-STS**, **DNSSEC**, **DANE
 | DNSSEC   | RFC 4033, 4034, 4035              |
 | DANE     | RFC 6698, RFC 7671, RFC 7672 (SMTP DANE) |
 | CAA      | RFC 6844, RFC 8659                |
+| TLS certificate expiry | RFC 5280 (validity), RFC 8461 §4.3 (MTA-STS), RFC 3207 (SMTP STARTTLS) |
 | BIMI     | BIMI Working Group / SVG Tiny P/S |
 
 ## Quick start
@@ -76,6 +78,12 @@ python3 check_dns.py example.com --dkim-selectors mailer1,mailer2
 # Whitelist multiple CAs for CAA checking
 python3 check_dns.py example.com --permitted-cas letsencrypt.org,sectigo.com,digicert.com
 
+# Also monitor certificate expiry on submission and IMAPS endpoints
+python3 check_dns.py example.com --cert-host mail.example.com:587 --cert-host imap.example.com:993
+
+# Monitor certificate endpoints listed in a file
+python3 check_dns.py example.com --cert-hosts-file /etc/check_dns/cert-hosts.txt
+
 # Show which mail providers the DANE check recognises
 python3 check_dns.py --list-providers
 
@@ -110,6 +118,11 @@ python3 check_dns.py example.com --dkim-selectors protonmail3
 | `--dane-strict`       | Grade a missing TLSA record as FAIL even where the provider offers no DANE and the domain owner has no available action. Default is WARNING. |
 | `--dane-self-hosted`  | Treat MX hosts outside the checked domain as zones you operate (e.g. `example.com` with MX `mail.example.net`). Forces TLSA publication guidance. |
 | `--dane-mx-limit N`   | Maximum MX hosts to check for DANE, in preference order. `0` checks all. Default: `5`. |
+| `--cert-host H[:P][/PROTO]` | Also check the certificate expiry of this endpoint. Repeatable. See [Certificate expiry checking](#certificate-expiry-checking). |
+| `--cert-hosts-file`   | File of certificate endpoints, one `HOST[:PORT][/PROTO]` per line; `#` comments allowed. |
+| `--no-cert-discovery` | Check only configured endpoints, not the MX hosts and MTA-STS policy host found in DNS. |
+| `--cert-warn-days N`  | WARNING at N days or fewer remaining. Default: `21`.                   |
+| `--cert-critical-days N` | FAIL at N days or fewer remaining; must be lower than the warning threshold. Default: `10`. |
 | `--list-providers`    | Print the mail providers recognised by the DANE check and exit.         |
 
 ## DANE checking
@@ -159,6 +172,55 @@ Each MX host with a TLSA record costs one SMTP connection on port 25. Lower `--d
 - **Chain retrieval is Python-version dependent.** `SSLSocket.get_unverified_chain()` is public from Python 3.13; earlier versions are handled through the equivalent private accessor. Where neither is available the DANE-TA records are reported as *not verified* — with the reason stated — and grade WARNING, never FAIL.
 - **Outbound port 25 must be open.** Many cloud providers and consumer ISPs block it. The tool distinguishes this failure from a genuine fault and says so.
 - Only SMTP on port 25 (`_25._tcp`) is checked. Submission ports are out of scope.
+
+## Certificate expiry checking
+
+The certificate actually served by each endpoint is read over the network and graded on the days left before it expires. Reading the live certificate, not the file on disk, also catches a renewal that succeeded but was never loaded because the service wasn't reloaded.
+
+### Which endpoints are checked
+
+By default the tool works out the mail endpoints from the domain's DNS:
+
+- **every MX host**, on port 25 with STARTTLS. The certificate is shared with the DANE check, so each host costs one connection, not two;
+- **`mta-sts.<domain>`** on port 443, when an MTA-STS record is published.
+
+Anything else is added with `--cert-host` (repeatable) or `--cert-hosts-file`. `--no-cert-discovery` turns off the DNS-derived endpoints, so only the configured ones are checked.
+
+### Endpoint format
+
+```
+HOST[:PORT][/PROTO]
+```
+
+- `PORT` defaults to `443`.
+- `PROTO` is how TLS is negotiated, which the port alone doesn't determine: `smtp` sends `EHLO` and `STARTTLS` first; `tls` starts TLS immediately. It defaults to `smtp` for ports 25 and 587, and `tls` for every other port. Override it for unusual setups, e.g. `mx.example.com:2525/smtp`.
+- `HOST` must be a DNS hostname, not an IP address. It is also sent as the SNI name, since many servers pick the certificate by name.
+
+A hosts file holds one endpoint per line:
+
+```
+# /etc/check_dns/cert-hosts.txt
+mail.example.com:587      # submission (STARTTLS)
+mail.example.com:465      # submission (implicit TLS)
+imap.example.com:993
+www.example.com
+```
+
+### Grading
+
+| Days remaining | Result |
+|---|---|
+| More than `--cert-warn-days` (21) | PASS |
+| 21 or fewer | WARNING: ACME clients usually renew at 30 days left, so a renewal has probably already failed |
+| `--cert-critical-days` (10) or fewer, or expired | FAIL |
+| Endpoint not reachable from this host | UNVERIFIED |
+
+The row's overall result is the worst result among its endpoints. An endpoint that can't be reached (timeout, connection refused, DNS failure) is graded **unverified**, not FAIL: on cloud hosts, outbound port 25 is often blocked, and that says nothing about the server. An endpoint that answers but serves no certificate, for example a server that doesn't offer STARTTLS, is a WARNING. Unverified results are ignored by alert state tracking, the same as for DNS lookup failures.
+
+The certificate isn't validated for trust (chain, hostname): a self-signed MX certificate pinned with DANE-EE is a legitimate setup, and its expiry still matters. Expiry has different consequences depending on where it happens:
+
+- **MX hosts:** senders enforcing MTA-STS reject an expired certificate (RFC 8461 §4.3), so mail stops arriving from them. DANE-EE senders ignore expiry by design (RFC 7672 §3.1.1).
+- **`mta-sts.` policy host:** new senders can't fetch the policy. Senders that already cached it keep using it until `max_age` runs out.
 
 ## Output
 
@@ -222,7 +284,7 @@ Carrying the old state forward is harmless for reporting, but the stored `notifi
 - Python 3.9 or newer (3.13+ additionally enables DANE-TA chain verification)
 - `dnspython` (DNS resolution and DNSSEC support)
 - `requests` (HTTP fetches for MTA-STS policy files and BIMI logos)
-- `cryptography` (DANE certificate hashing — optional, only required for full DANE validation)
+- `cryptography` (DANE certificate hashing and certificate expiry parsing)
 
 All listed in `requirements.txt`. No dependencies were added by the DANE work: SMTP handling uses `smtplib` from the standard library.
 

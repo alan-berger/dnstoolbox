@@ -5,4 +5,4 @@
 
 dnspython>=2.4.0        # DNS resolution, DNSSEC and TLSA record types
 requests>=2.28.0        # MTA-STS policy files, BIMI logos and VMCs, ntfy, healthchecks
-cryptography>=41.0.0    # DANE certificate parsing and TLSA hash computation
+cryptography>=41.0.0    # DANE TLSA hashing and certificate expiry parsing
