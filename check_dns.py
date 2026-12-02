@@ -3501,13 +3501,20 @@ def process_state(domain, results_by_key, state, ntfy_url, now, ntfy_token=None)
       Degradation (green → amber/red):
         Notification fires only if the check has been non-green for 2 or more
         consecutive runs AND the episode originated from a green state.
-        warn → missing transitions are not re-notified. If a configured send
-        fails, the episode is not marked notified, so the next run retries.
+        If a configured send fails, the episode is not marked notified, so
+        the next run retries.
+
+      Escalation (amber → red within one episode):
+        One further notification fires when the status becomes more severe
+        than the status the episode was last alerted at. Without it, a
+        certificate alerted at WARNING (21 days left) would stay silent as it
+        went FAIL and expired. An episode escalates at most once, since red
+        is the most severe status.
 
       Recovery (any non-green → green):
-        Notification fires on the first green result, but only if a
-        degradation alert was delivered for the episode; a non-green spell
-        too short to alert on ends silently.
+        Notification fires on the first green result, but only if an alert
+        was delivered for the episode; a non-green spell too short to alert
+        on ends silently.
 
       Unverified ('unknown'):
         The check could not be completed, which says nothing about the
@@ -3540,7 +3547,7 @@ def process_state(domain, results_by_key, state, ntfy_url, now, ntfy_token=None)
                 'status':                    curr_status,
                 'consecutive_non_green':     0 if curr_status == 'ok' else 1,
                 'episode_started_from_green': False,
-                'notified':                  False,
+                'notified_at_status':        None,
                 'last_changed':              now,
                 'last_run':                  now,
             }
@@ -3548,10 +3555,17 @@ def process_state(domain, results_by_key, state, ntfy_url, now, ntfy_token=None)
 
         prev_status = prev['status']
 
+        # Status this episode was last alerted at, or None if not alerted.
+        # State files written before escalation existed store a boolean
+        # 'notified'; True is read as "alerted at the previous status".
+        notified_at = prev.get('notified_at_status')
+        if notified_at is None and prev.get('notified'):
+            notified_at = prev_status
+
         # ── Recovery ──────────────────────────────────────────────────────
         if curr_status == 'ok':
             # Only announce a recovery the user was told needed recovering.
-            if prev_status != 'ok' and prev.get('notified'):
+            if prev_status != 'ok' and notified_at is not None:
                 msg = (
                     f"{label} has returned to green for {domain}.\n"
                     f"Previous status: {_STATUS_COLOUR[prev_status]}"
@@ -3568,7 +3582,7 @@ def process_state(domain, results_by_key, state, ntfy_url, now, ntfy_token=None)
                 'status':                    'ok',
                 'consecutive_non_green':     0,
                 'episode_started_from_green': False,
-                'notified':                  False,
+                'notified_at_status':        None,
                 'last_changed': now if prev_status != 'ok' else prev.get('last_changed', now),
                 'last_run':                  now,
             }
@@ -3582,37 +3596,49 @@ def process_state(domain, results_by_key, state, ntfy_url, now, ntfy_token=None)
             new_consecutive    = prev.get('consecutive_non_green', 1) + 1
             started_from_green = prev.get('episode_started_from_green', False)
 
-        already_notified = prev.get('notified', False)
-
+        escalated = (
+            notified_at is not None
+            and _STATUS_SEVERITY[curr_status] > _STATUS_SEVERITY[notified_at]
+        )
         alert_due = (
             started_from_green
-            and not already_notified
             and new_consecutive >= 2
+            and (notified_at is None or escalated)
         )
 
         informed = False
         if alert_due:
             colour_label = _STATUS_COLOUR[curr_status]
-            msg = (
-                f"{label} has degraded from green to {colour_label} for {domain}.\n"
-                f"Confirmed on {new_consecutive} consecutive checks.\n"
-                "Review your DNS configuration."
-            )
+            if escalated:
+                from_label = _STATUS_COLOUR[notified_at]
+                msg = (
+                    f"{label} has worsened from {from_label} to {colour_label} "
+                    f"for {domain}.\n"
+                    f"Non-green for {new_consecutive} consecutive checks; this "
+                    f"episode was already alerted at {from_label}."
+                )
+                title = f"[ESCALATED] {label} {from_label} to {colour_label} - {domain}"
+                note  = (f"Escalation alert: {label} ({from_label} → {colour_label}, "
+                         f"{new_consecutive} consecutive runs)")
+            else:
+                msg = (
+                    f"{label} has degraded from green to {colour_label} for {domain}.\n"
+                    f"Confirmed on {new_consecutive} consecutive checks.\n"
+                    "See the report for details."
+                )
+                title = f"[ALERT] {label} degraded - {domain}"
+                note  = (f"Degradation alert: {label} "
+                         f"(green → {colour_label}, {new_consecutive} consecutive runs)")
             informed = _notify(
                 ntfy_url, ntfy_token,
-                title=f"[ALERT] {label} degraded - {domain}",
-                body=msg,
-                status=curr_status,
-                note=(f"Degradation alert: {label} "
-                      f"(green → {colour_label}, {new_consecutive} consecutive runs)"),
-                sent=sent,
+                title=title, body=msg, status=curr_status, note=note, sent=sent,
             )
 
         state['checks'][key] = {
             'status':                    curr_status,
             'consecutive_non_green':     new_consecutive,
             'episode_started_from_green': started_from_green,
-            'notified':                  already_notified or informed,
+            'notified_at_status':        curr_status if informed else notified_at,
             'last_changed': now if prev_status != curr_status else prev.get('last_changed', now),
             'last_run':                  now,
         }

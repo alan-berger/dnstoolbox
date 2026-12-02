@@ -237,9 +237,9 @@ Each check renders as a coloured block with status badge, one-sentence summary, 
 State is persisted in a JSON file keyed by domain. On each run, every delivery-critical check (everything except BIMI) is compared against its previous value:
 
 - **Degradation** (green → amber/red): alert fires **only after two consecutive non-green runs** originating from a green state. This eliminates false positives from transient DNS resolution issues. Repeated alerts within the same episode are suppressed.
-- **Warn-to-fail** transitions (amber → red within an ongoing non-green episode): no new alert. The episode is already known.
-- **Recovery** (any non-green → green): alert fires on the first green result, but only if a degradation alert was delivered for that episode. A non-green spell too short to alert on ends silently.
-- **Delivery failures**: an alert counts as sent only if the ntfy server accepts it (HTTP 2xx). If a degradation alert fails to send (network error, expired token, wrong topic URL), the episode is not marked as notified and the next run retries it. The terminal report lists each notification as sent, failed, or not sent (no `--ntfy-url`).
+- **Escalation** (amber → red within an episode that was already alerted): **one** further alert fires, marked `[ESCALATED]`. A certificate alerted at WARNING (21 days left) therefore alerts again when it reaches FAIL (10 days), instead of staying silent through the expiry. An episode escalates at most once, since red is the most severe status; going back to amber and red again doesn't repeat it.
+- **Recovery** (any non-green → green): alert fires on the first green result, but only if an alert was delivered for that episode. A non-green spell too short to alert on ends silently.
+- **Delivery failures**: an alert counts as sent only if the ntfy server accepts it (HTTP 2xx). If a degradation or escalation alert fails to send (network error, expired token, wrong topic URL), the episode is not marked as notified and the next run retries it. The terminal report lists each notification as sent, failed, or not sent (no `--ntfy-url`).
 - **Unverified** (a lookup returned SERVFAIL/REFUSED or timed out): the run continues and the check is shown as UNVERIFIED, but it is **ignored by state tracking**. It neither counts toward a degradation nor ends an episode, so a resolver hiccup never produces an alert. NXDOMAIN and NODATA remain authoritative "record absent" answers and are graded normally.
 
 If no `--ntfy-url` is given, state is still tracked but no alerts are sent.
@@ -277,7 +277,9 @@ The DANE check now grades some situations differently, so **delete `check_dns_st
 
 DNS lookup failures also changed: a lookup that times out was previously graded as a missing record, and a SERVFAIL aborted the run. Both are now reported as UNVERIFIED. This needs no state reset, since unverified results are never written to state.
 
-Carrying the old state forward is harmless for reporting, but the stored `notified` flag from a previous episode can suppress the alert on the next genuine degradation.
+Carrying the old state forward is harmless for reporting, but the stored notification state from a previous episode can suppress the alert on the next genuine degradation.
+
+Escalation alerts store the status an episode was alerted at (`notified_at_status`) instead of the earlier `notified` true/false flag. Older state files are read correctly, with an existing `notified: true` treated as alerted at the stored status, so no reset is needed for this change.
 
 ## Requirements
 

@@ -36,10 +36,10 @@ class Ntfy:
 @pytest.fixture
 def run(monkeypatch):
     """run(statuses, url=URL, ntfy=None) -> (state, notes per run, fake)."""
-    def _run(statuses, url=URL, ntfy=None):
+    def _run(statuses, url=URL, ntfy=None, state=None):
         ntfy = ntfy or Ntfy()
         monkeypatch.setattr(check_dns, 'send_ntfy', ntfy)
-        state, notes = {'checks': {}}, []
+        state, notes = state or {'checks': {}}, []
         for status in statuses:
             results = {'dane': ('DANE Record', [], status, '', [])}
             notes.append(check_dns.process_state('example.com', results, state, url, 'now'))
@@ -66,7 +66,7 @@ def test_alerted_episode_gets_recovery(run):
     assert notes[2] == ['Degradation alert: DANE Record '
                         '(green → amber, 2 consecutive runs) — sent']
     assert notes[3] == ['Recovery: DANE Record (amber → green) — sent']
-    assert state['checks']['dane']['notified'] is False      # reset for next episode
+    assert state['checks']['dane']['notified_at_status'] is None   # reset for next episode
 
 
 def test_new_episode_after_recovery_alerts_again(run):
@@ -83,7 +83,7 @@ def test_failed_degradation_send_is_retried(run):
     assert len(ntfy.titles) == 2                              # retried on run 4
     assert notes[2][0].endswith('— send FAILED (see warning above)')
     assert notes[3][0].endswith('— sent')
-    assert state['checks']['dane']['notified'] is True
+    assert state['checks']['dane']['notified_at_status'] == 'warn'
 
 
 def test_failed_degradation_then_recovery_is_silent(run):
@@ -131,3 +131,81 @@ def test_send_ntfy_network_error_is_failure(monkeypatch, capsys):
     monkeypatch.setattr(check_dns.requests, 'post', boom)
     assert check_dns.send_ntfy(URL, 't', 'b', 'warn') is False
     assert 'ntfy notification failed' in capsys.readouterr().err
+
+
+# ---------------------------------------------------------------------------
+# Escalation (amber -> red within one episode)
+# ---------------------------------------------------------------------------
+
+def kinds(ntfy):
+    return [t.split(']')[0].lstrip('[') for t in ntfy.titles]
+
+
+def test_certificate_lifecycle_escalates_then_recovers(run):
+    """WARNING at 21 days, FAIL at 10, then renewed: three alerts in total."""
+    state, notes, ntfy = run(['ok', 'warn', 'warn', 'warn', 'missing', 'missing', 'ok'])
+    assert kinds(ntfy) == ['ALERT', 'ESCALATED', 'RECOVERED']
+    assert notes[4] == ['Escalation alert: DANE Record (amber → red, 4 consecutive runs) — sent']
+    assert ntfy.titles[1] == '[ESCALATED] DANE Record amber to red - example.com'
+    assert notes[5] == []                                    # not repeated
+    assert notes[6] == ['Recovery: DANE Record (red → green) — sent']
+
+
+def test_episode_alerted_at_red_never_escalates(run):
+    _, _, ntfy = run(['ok', 'missing', 'missing', 'warn', 'missing', 'missing'])
+    assert kinds(ntfy) == ['ALERT']
+
+
+def test_escalates_at_most_once_per_episode(run):
+    _, _, ntfy = run(['ok', 'warn', 'warn', 'missing', 'warn', 'missing', 'warn'])
+    assert kinds(ntfy) == ['ALERT', 'ESCALATED']
+
+
+def test_worsening_before_first_alert_is_a_plain_alert(run):
+    # amber for one run, red on the next: the first alert is at red, no escalation.
+    _, notes, ntfy = run(['ok', 'warn', 'missing', 'missing'])
+    assert kinds(ntfy) == ['ALERT']
+    assert notes[2] == ['Degradation alert: DANE Record (green → red, 2 consecutive runs) — sent']
+
+
+def test_failed_escalation_is_retried(run):
+    state, notes, ntfy = run(['ok', 'warn', 'warn', 'missing', 'missing'],
+                             ntfy=Ntfy([True, False, True]))
+    assert kinds(ntfy) == ['ALERT', 'ESCALATED', 'ESCALATED']
+    assert notes[3][0].endswith('— send FAILED (see warning above)')
+    assert notes[4][0].endswith('— sent')
+    assert state['checks']['dane']['notified_at_status'] == 'missing'
+
+
+def test_unverified_run_does_not_block_escalation(run):
+    _, _, ntfy = run(['ok', 'warn', 'warn', 'unknown', 'missing'])
+    assert kinds(ntfy) == ['ALERT', 'ESCALATED']
+
+
+def test_escalation_without_url_reported_once(run):
+    _, notes, _ = run(['ok', 'warn', 'warn', 'missing', 'missing'], url=None)
+    assert notes[3] == ['Escalation alert: DANE Record (amber → red, 3 consecutive runs) '
+                        '— not sent (no --ntfy-url set)']
+    assert notes[4] == []
+
+
+def test_legacy_boolean_notified_state_is_migrated(run):
+    # A state file from before escalation: alerted at amber, boolean flag.
+    legacy = {'checks': {'dane': {
+        'status': 'warn', 'consecutive_non_green': 3,
+        'episode_started_from_green': True, 'notified': True,
+        'last_changed': 'then', 'last_run': 'then',
+    }}}
+    state, _, ntfy = run(['missing', 'ok'], state=legacy)
+    assert kinds(ntfy) == ['ESCALATED', 'RECOVERED']
+    assert 'notified' not in state['checks']['dane']
+
+
+def test_legacy_unnotified_state_still_alerts_normally(run):
+    legacy = {'checks': {'dane': {
+        'status': 'warn', 'consecutive_non_green': 1,
+        'episode_started_from_green': True, 'notified': False,
+        'last_changed': 'then', 'last_run': 'then',
+    }}}
+    _, _, ntfy = run(['warn'], state=legacy)
+    assert kinds(ntfy) == ['ALERT']
