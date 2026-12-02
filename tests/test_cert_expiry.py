@@ -443,3 +443,13 @@ def test_cli_rejects_bad_cert_host(monkeypatch, tmp_path, capsys):
 
 def test_cert_expiry_is_alert_tracked():
     assert 'cert_expiry' in check_dns.DELIVERY_CRITICAL_KEYS
+
+
+def test_warning_advice_matches_days_left(fake_dns, endpoints):
+    # Below 30 days a renewal should already have happened; above it, it may not have yet.
+    _, _, _, soon = one_target(fake_dns, endpoints, der(15))
+    assert 'probably already failed' in soon[0]
+    _, status, _, later = one_target(fake_dns, endpoints, der(40), warn_days=45, critical_days=10)
+    assert status == 'warn'
+    assert 'probably already failed' not in later[0]
+    assert 'within the warning threshold of 45 days' in later[0]
