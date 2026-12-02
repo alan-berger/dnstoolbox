@@ -3149,11 +3149,16 @@ def _fetch_tls_certificate(hostname, port=443, timeout=10):
     is actually served, including expired or self-signed certificates.
     SNI is sent, since many servers choose the certificate by name.
 
+    TLS 1.0 and 1.1 are refused (RFC 8996 deprecates them). A server that
+    only offers those versions fails the handshake and is reported as a
+    warning, which is the right outcome: no modern client can use it.
+
     Returns (cert_der, None) or (None, error). Connection-level failures are
     returned as _Unreachable.
     """
     try:
         context = ssl.create_default_context()
+        context.minimum_version = ssl.TLSVersion.TLSv1_2
         context.check_hostname = False
         context.verify_mode    = ssl.CERT_NONE
 
