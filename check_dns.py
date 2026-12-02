@@ -3067,6 +3067,7 @@ def check_bimi(domain):
 # than normal operation. Overridable with --cert-warn-days/--cert-critical-days.
 _CERT_WARN_DAYS     = 21
 _CERT_CRITICAL_DAYS = 10
+_ACME_RENEWAL_DAYS  = 30   # Certbot's default renewal point, used in advice text
 
 # Ports whose services negotiate TLS with SMTP STARTTLS rather than speaking
 # TLS from the first byte. Any other port defaults to implicit TLS; an
@@ -3294,13 +3295,20 @@ def _check_cert_target(host, port, protocol, origin, warn_days, critical_days):
             "after renewal."
         )
     if days <= warn_days:
+        if days < _ACME_RENEWAL_DAYS:
+            advice = (
+                f"{host} expires in {days} day(s). ACME clients normally renew at "
+                f"{_ACME_RENEWAL_DAYS} days remaining, so a scheduled renewal has "
+                "probably already failed: check the renewal logs."
+            )
+        else:
+            advice = (
+                f"{host} expires in {days} day(s), within the warning threshold of "
+                f"{warn_days} days. Make sure a renewal is scheduled before it expires."
+            )
         return 'warn', (
             f"⚠ {where} — expires in {days} day(s) (notAfter {not_after})"
-        ), (
-            f"{host} expires in {days} day(s). ACME clients normally renew at 30 days "
-            "remaining, so a scheduled renewal has probably already failed: check the "
-            "renewal logs."
-        )
+        ), advice
     return 'ok', f"✓ {where} — expires in {days} day(s) (notAfter {not_after})", None
 
 
