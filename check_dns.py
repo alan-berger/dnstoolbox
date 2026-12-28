@@ -23,7 +23,7 @@ import sys
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 import dns.dnssec
 import dns.exception
@@ -1236,8 +1236,174 @@ def _dmarc_not_fully_enforced(tags):
     return None
 
 
+def _dmarc_tags(records):
+    """
+    Return the tags of the one DMARC record in 'records' with values in their
+    original case, or None unless exactly one record is valid.
+
+    Receivers discard every record when more than one is valid.
+    """
+    valid = []
+    for record in records:
+        tags = {name.lower(): value for name, value in _parse_tag_list(record).items()}
+        if next(iter(tags), None) == 'v' and tags['v'].lower() == 'dmarc1':
+            valid.append(tags)
+    return valid[0] if len(valid) == 1 else None
+
+
+def _parse_report_uris(value, schemes):
+    """
+    Split a rua=/ruf= value into (uri, host, error) tuples.
+
+    Shared by DMARC and TLS-RPT. Exactly one of host and error is set. The
+    obsolete DMARC '!10m' size suffix is dropped, as receivers do.
+    """
+    parsed = []
+    for uri in filter(None, (part.strip() for part in value.split(','))):
+        shown = _sanitise_tag_value(uri, 200)
+        try:
+            parts = urlparse(re.sub(r'![0-9]+[kmgt]?$', '', uri, flags=re.IGNORECASE))
+            if parts.scheme not in schemes:
+                allowed = ' or '.join(f"{scheme}:" for scheme in schemes)
+                parsed.append((shown, None, f"is not a {allowed} URI"))
+                continue
+            if parts.scheme == 'mailto':
+                local, _, host = unquote(parts.path).rpartition('@')
+                if not local:
+                    raise ValueError("no address")
+            else:
+                host = parts.hostname or ''
+            parsed.append((shown, validate_domain(host), None))
+        except ValueError:
+            parsed.append((shown, None, "is malformed"))
+    return parsed
+
+
+def _organizational_domain(name):
+    """
+    Find a name's Organizational Domain with the RFC 9989 §4.10 tree walk.
+
+    May raise DnsVerificationError.
+    """
+    labels = name.split('.')
+    found  = name
+    start  = True
+    while labels:
+        current = '.'.join(labels)
+        tags = _dmarc_tags(get_dns_records(f"_dmarc.{current}", 'TXT'))
+        if tags:
+            psd = tags.get('psd', '').lower()
+            if psd == 'n':
+                return current
+            if psd == 'y' and not start:
+                return '.'.join(name.split('.')[-(len(labels) + 1):])
+            found = current             # the shortest name with a record wins
+        start  = False
+        labels = labels[1:] if len(labels) <= 8 else labels[-7:]
+    return found
+
+
+def _same_organization(domain, host):
+    """
+    True if both names belong to one organisation, so that reports between
+    them need no authorisation.
+
+    A name and its own subdomain are taken as the same organisation without
+    walking the tree. May raise DnsVerificationError.
+    """
+    if domain == host or domain.endswith('.' + host) or host.endswith('.' + domain):
+        return True
+    return _organizational_domain(domain) == _organizational_domain(host)
+
+
+def _report_authorisation(domain, host):
+    """
+    Check that 'host' agrees to receive DMARC reports about 'domain'
+    (RFC 9990 §4, RFC 9991 §5). Returns None if it does, else the problem.
+
+    May raise DnsVerificationError.
+    """
+    name = f"{domain}._report._dmarc.{host}"
+    if len(name) > 253:
+        return "cannot be authorised because the record name would be too long"
+    # Several records may be published here, unlike at _dmarc.<domain>.
+    grants = [tags for tags in (_dmarc_tags([r]) for r in get_dns_records(name, 'TXT')) if tags]
+    if not grants:
+        return f"has not authorised reports for this domain (no record at {name})"
+    for tags in grants:
+        for _, override, error in _parse_report_uris(tags.get('rua', ''), ('mailto',)):
+            if error or override != host:
+                return f"redirects reports to a different host in the record at {name}"
+    return None
+
+
+def _check_dmarc_reporting(domain, tags):
+    """
+    Check every rua= and ruf= destination.
+
+    Returns (lines, problems, failure): report lines, the number of
+    destinations that will not receive reports, and the DnsVerificationError
+    if any of them could not be verified.
+    """
+    lines, problems, failure = [], 0, None
+    external = {}
+    for tag in ('rua', 'ruf'):
+        for uri, host, error in _parse_report_uris(tags.get(tag, ''), ('mailto',)):
+            if error is None:
+                try:
+                    if host not in external:
+                        external[host] = (
+                            (False, None) if _same_organization(domain, host)
+                            else (True, _report_authorisation(domain, host)))
+                    is_external, error = external[host]
+                    if error is None:
+                        if is_external:
+                            lines.append(f"{tag}: {host} has authorised reports for this domain")
+                        continue
+                except DnsVerificationError as exc:
+                    failure = exc
+                    lines.append(f"{tag}: authorisation at {host} could not be verified: "
+                                 f"{exc.reason}")
+                    continue
+                error = f"{host} {error}"
+            else:
+                error = f"{uri} {error}"
+            problems += 1
+            lines.append(f"{tag}: {error}")
+    return lines, problems, failure
+
+
 def check_dmarc(domain):
+    """Grade the DMARC policy, then check that its reports can be delivered."""
     dmarc_records = get_dns_records(f"_dmarc.{domain}", 'TXT')
+    result = _grade_dmarc_policy(domain, dmarc_records)
+    tags   = _dmarc_tags(dmarc_records)
+    if tags is None:
+        return result
+
+    records, status, summary, suggestions = result
+    lines, problems, failure = _check_dmarc_reporting(domain, tags)
+    records = records + lines
+    if problems:
+        summary += (
+            f" {problems} report destination(s) will not receive reports: receivers "
+            "ignore a destination that is invalid or has not agreed to accept them."
+        )
+        suggestions = suggestions + [
+            "For each unauthorised destination, ask the report provider to publish "
+            "the TXT record 'v=DMARC1;' at the name shown, or remove the address. "
+            "This often breaks after changing provider.",
+            "Verify with: dig TXT yourdomain.com._report._dmarc.<report host>",
+        ]
+        if status == 'ok':
+            status = 'warn'
+    elif failure is not None and status == 'ok':
+        raise failure
+    return records, status, summary, suggestions
+
+
+def _grade_dmarc_policy(domain, dmarc_records):
+    """Grade the published policy, without looking at report destinations."""
     if not dmarc_records:
         return (
             ["No DMARC record found"],

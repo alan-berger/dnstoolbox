@@ -30,7 +30,7 @@ It checks: **MX**, **SPF**, **DKIM**, **DMARC**, **MTA-STS**, **DNSSEC**, **DANE
 | MX       | RFC 5321, RFC 7505 (null MX)      |
 | SPF      | RFC 7208                          |
 | DKIM     | RFC 6376                          |
-| DMARC    | RFC 7489, RFC 9989 (`t=`, removal of `pct=`) |
+| DMARC    | RFC 7489, RFC 9989, RFC 9990, RFC 9991 |
 | MTA-STS  | RFC 8461                          |
 | DNSSEC   | RFC 4033, 4034, 4035              |
 | DANE     | RFC 6698, RFC 7671, RFC 7672 (SMTP DANE) |
@@ -140,6 +140,10 @@ The SPF check follows `include:` and `redirect=` targets and grades what happens
 | More than one SPF record | FAIL |
 
 Targets containing macros (`%{i}` and so on) depend on the message being checked, so they are noted and not followed. The separate RFC 7208 limit on void lookups is not checked.
+
+## DMARC report destinations
+
+If `rua=` or `ruf=` sends reports to another organisation, that organisation must publish `<your domain>._report._dmarc.<their domain>` or receivers ignore the address (RFC 9990 §4, RFC 9991 §5). The check looks for that record and gives a WARNING if it's missing, or if a destination isn't a valid `mailto:` URI. Addresses in your own domain need no authorisation. For related domains, the organisation is worked out with the RFC 9989 tree walk.
 
 ## Domains that handle no email
 
