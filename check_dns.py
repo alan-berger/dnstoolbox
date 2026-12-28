@@ -11,6 +11,7 @@ Project: https://github.com/alan-berger/dnstoolbox
 License: MIT
 """
 import argparse
+import hashlib
 import html as html_lib
 import ipaddress
 import json
@@ -28,6 +29,9 @@ import dns.dnssec
 import dns.exception
 import dns.flags
 import dns.message
+import dns.name
+import dns.rdata
+import dns.rdataclass
 import dns.rdatatype
 import dns.resolver
 import requests
@@ -47,8 +51,9 @@ RESET  = "\033[0m"
 #   warn     — checked; present but suboptimal
 #   missing  — checked; absent or critically misconfigured
 #   unknown  — could NOT be checked (resolver SERVFAIL / timeout). This says
-#              nothing about the domain's configuration, so it is excluded from
-#              state tracking and never triggers a degradation or recovery alert.
+#              nothing about the domain's configuration, so it never counts as a
+#              degradation or recovery. If it persists, a separate alert says the
+#              check has gone blind.
 _STATUS_ANSI    = {'ok': GREEN, 'warn': YELLOW, 'missing': RED, 'unknown': BLUE}
 _STATUS_SYMBOL  = {'ok': '✓',   'warn': '⚠',   'missing': '✗', 'unknown': '?'}
 _STATUS_LABEL   = {'ok': 'PASS', 'warn': 'WARNING', 'missing': 'FAIL', 'unknown': 'UNVERIFIED'}
@@ -336,8 +341,8 @@ def _unverified_result(exc):
         [str(exc)],
         'unknown',
         "This check could not be completed because a DNS lookup failed. "
-        "This is not evidence that the record is missing; the result is "
-        "excluded from status tracking and alerting.",
+        "This is not evidence that the record is missing, so it does not count "
+        "as a change of status.",
         [
             f"Retry later, or query another resolver to compare: "
             f"dig {exc.record_type} {exc.name} @1.1.1.1 and @8.8.8.8",
@@ -1683,16 +1688,53 @@ def check_mta_sts(domain):
 # DNSSEC (RFC 4033-4035)
 # ---------------------------------------------------------------------------
 
+# DS digest types (RFC 4509, RFC 6605). SHA-1 is obsolete for new records but
+# validators still accept it, so it counts when deciding whether a DS matches.
+_DS_DIGESTS = {1: hashlib.sha1, 2: hashlib.sha256, 4: hashlib.sha384}
+
+
+def _ds_matches_dnskey(domain, ds_text, dnskey_text):
+    """
+    True if a DS record refers to a DNSKEY (RFC 4034 §5.1.4), or None if the
+    DS uses a digest type this tool cannot compute.
+    """
+    ds  = dns.rdata.from_text(dns.rdataclass.IN, dns.rdatatype.DS, ds_text)
+    key = dns.rdata.from_text(dns.rdataclass.IN, dns.rdatatype.DNSKEY, dnskey_text)
+    digest = _DS_DIGESTS.get(int(ds.digest_type))
+    if digest is None:
+        return None
+    if ds.algorithm != key.algorithm or ds.key_tag != dns.dnssec.key_id(key):
+        return False
+    owner = dns.name.from_text(domain).canonicalize().to_wire()
+    return digest(owner + key.to_wire()).digest() == ds.digest
+
+
 def check_dnssec(domain):
     """
-    Check DNSSEC by looking for DNSKEY records at the apex.
+    Check that the domain is signed and that the parent zone vouches for it.
 
-    This is a structural check only — it does not walk the chain of trust
-    from the root. For a full validation use 'dig +dnssec' or a validating
-    resolver.
+    A signed zone protects nothing until its parent publishes a DS record
+    matching one of its keys. The chain above the parent is not walked.
     """
     try:
         dnskey_records = get_dns_records(domain, 'DNSKEY')
+        ds_records     = get_dns_records(domain, 'DS')
+
+        if ds_records and not dnskey_records:
+            return (
+                [f"DS: {r}" for r in ds_records] + ["No DNSKEY records found"],
+                "missing",
+                "The parent zone publishes a DS record but the domain has no DNSKEY "
+                "records. Validating resolvers treat every answer for this domain as "
+                "bogus, so it is unreachable for their users.",
+                [
+                    "If DNSSEC was switched off, remove the DS record at your "
+                    "registrar now.",
+                    "If the domain should be signed, restore signing at your DNS "
+                    "provider with the key the DS record refers to.",
+                    "Compare: dig DS yourdomain.com and dig DNSKEY yourdomain.com",
+                ],
+            )
 
         if not dnskey_records:
             return (
@@ -1714,13 +1756,54 @@ def check_dnssec(domain):
 
         results = [f"Found {len(dnskey_records)} DNSKEY record(s)"]
         results.extend(dnskey_records[:2])  # Show first 2 DNSKEY records
-        results.append("DNSSEC structure: DNSKEY records published")
+        results.extend(f"DS: {r}" for r in ds_records)
 
+        if not ds_records:
+            return (
+                results + ["No DS record at the parent zone"],
+                "missing",
+                "The zone is signed but its parent publishes no DS record, so the "
+                "chain of trust is broken and resolvers treat the domain as "
+                "unsigned. DNSSEC and DANE provide no protection.",
+                [
+                    "Copy the DS record from your DNS provider to your registrar. "
+                    "This is a separate step from enabling signing.",
+                    "Verify with: dig DS yourdomain.com",
+                ],
+            )
+
+        matches = [_ds_matches_dnskey(domain, ds, key)
+                   for ds in ds_records for key in dnskey_records]
+        if True not in matches:
+            if None in matches:
+                return (
+                    results,
+                    "warn",
+                    "The DS record could not be matched to a published key because it "
+                    "uses a digest type this tool does not support.",
+                    ["Check the chain with a full validator, e.g.: delv yourdomain.com"],
+                )
+            return (
+                results + ["No DS record matches a published DNSKEY"],
+                "missing",
+                "The DS record at the parent does not match any key the zone "
+                "publishes. Validating resolvers treat every answer for this domain "
+                "as bogus, so it is unreachable for their users.",
+                [
+                    "This usually follows a key rollover or a change of DNS provider. "
+                    "Replace the DS record at your registrar with the one for the "
+                    "current key.",
+                    "Compare the key tags: dig DS yourdomain.com and "
+                    "dig +multi DNSKEY yourdomain.com",
+                ],
+            )
+
+        results.append("Chain: DS record at the parent matches a published DNSKEY")
         return (
             results,
             "ok",
-            "DNSSEC is enabled and DNSKEY records are published. DNS responses "
-            "can be cryptographically verified.",
+            "DNSSEC is enabled: the zone publishes its keys and the parent's DS "
+            "record matches one of them.",
             [],
         )
     except DnsVerificationError:
@@ -3714,8 +3797,8 @@ def check_cert_expiry(domain, extra_targets=(), discover=True,
                    f"{warn_days} days.")
     elif overall == 'unknown':
         summary = (f"No certificate problems found, but {unreachable} endpoint(s) could "
-                   "not be checked from this host. This is not evidence of a problem; "
-                   "the result is excluded from status tracking and alerting.")
+                   "not be checked from this host. This is not evidence of a problem, "
+                   "so it does not count as a change of status.")
     elif overall == 'warn':
         summary = ("One or more certificates are approaching expiry or could not be "
                    "read. Renewal may have stopped working.")
@@ -3840,7 +3923,77 @@ def ping_healthcheck(url):
         print(f"  Warning: healthcheck ping failed: {e}", file=sys.stderr)
 
 
-def process_state(domain, results_by_key, state, ntfy_url, now, ntfy_token=None):
+# Consecutive unverified runs before saying that a check has gone blind. Higher
+# than the two runs used for degradations, because resolver faults are commoner
+# than real changes and usually clear by themselves.
+_UNVERIFIED_ALERT_RUNS = 4
+
+
+def _process_unverified(domain, results_by_key, state, ntfy_url, now, ntfy_token,
+                        alert_runs, sent):
+    """
+    Alert when checks that used to work have been unverified for alert_runs
+    consecutive runs, and again when they can be verified once more.
+
+    Without this the monitor falls silent exactly when DNSSEC breaks: expired
+    signatures make a validating resolver return SERVFAIL, which every check
+    reports as unverified.
+
+    Checks with no stored state are skipped. They have never been verified
+    from this host (outbound port 25 blocked, for example), so nothing changed.
+    A resolver fault hits most checks at once, so each event sends one message
+    covering all of them. alert_runs=0 turns this off.
+    """
+    overdue, cleared, all_blind = [], [], []
+
+    for key in sorted(DELIVERY_CRITICAL_KEYS & results_by_key.keys()):
+        prev = state['checks'].get(key)
+        if prev is None:
+            continue
+        label, _, status, _, _ = results_by_key[key]
+        if status != 'unknown':
+            if prev.pop('unverified_notified', False):
+                cleared.append(f"{label}: {_STATUS_COLOUR[status]}")
+            prev.pop('consecutive_unverified', None)
+            continue
+        prev['last_run'] = now
+        prev['consecutive_unverified'] = prev.get('consecutive_unverified', 0) + 1
+        if alert_runs and prev['consecutive_unverified'] >= alert_runs:
+            all_blind.append(label)
+            if not prev.get('unverified_notified'):
+                overdue.append((prev, label))
+
+    if overdue:
+        labels = [label for _, label in overdue]
+        informed = _notify(
+            ntfy_url, ntfy_token,
+            title=f"[UNVERIFIED] {len(all_blind)} check(s) blind - {domain}",
+            body=(
+                f"Not verifiable for at least {alert_runs} consecutive runs on "
+                f"{domain}: {', '.join(all_blind)}.\n"
+                "Changes to them will go unnoticed until this clears. Check the "
+                "resolver, then DNSSEC: expired signatures look like this."
+            ),
+            status='unknown',
+            note=f"Unverified alert: {', '.join(labels)} ({alert_runs}+ consecutive runs)",
+            sent=sent,
+        )
+        for prev, _ in overdue:
+            prev['unverified_notified'] = informed
+
+    if cleared:
+        _notify(
+            ntfy_url, ntfy_token,
+            title=f"[VERIFIED] {len(cleared)} check(s) working again - {domain}",
+            body=f"These can be verified again for {domain}:\n" + "\n".join(cleared),
+            status='ok',
+            note=f"Verified again: {', '.join(cleared)}",
+            sent=sent,
+        )
+
+
+def process_state(domain, results_by_key, state, ntfy_url, now, ntfy_token=None,
+                  unverified_alert_runs=_UNVERIFIED_ALERT_RUNS):
     """
     For each delivery-critical check, compare the current result against
     saved state and apply the notification rules:
@@ -3865,15 +4018,19 @@ def process_state(domain, results_by_key, state, ntfy_url, now, ntfy_token=None)
 
       Unverified ('unknown'):
         The check could not be completed, which says nothing about the
-        domain. Stored status and counters are left untouched (only last_run
-        advances), so an unknown run neither counts toward a degradation nor
-        ends an episode, and no first-run baseline is recorded from it.
+        domain. Stored status and degradation counters are left untouched, so
+        an unknown run neither counts toward a degradation nor ends an
+        episode, and no first-run baseline is recorded from it. A long spell
+        gets its own alert: see _process_unverified().
 
     State is updated in-place. Returns a list of human-readable strings,
     one per notification event, each stating whether it was sent, failed,
     or was not sent because no ntfy URL is configured (for terminal display).
     """
     sent = []
+
+    _process_unverified(domain, results_by_key, state, ntfy_url, now, ntfy_token,
+                        unverified_alert_runs, sent)
 
     for key in DELIVERY_CRITICAL_KEYS:
         if key not in results_by_key:
@@ -3884,8 +4041,6 @@ def process_state(domain, results_by_key, state, ntfy_url, now, ntfy_token=None)
 
         # ── Unverified: transparent to state tracking ─────────────────────
         if curr_status == 'unknown':
-            if prev is not None:
-                prev['last_run'] = now
             continue
 
         # ── First run for this check: establish baseline, no notification ──
@@ -4375,6 +4530,14 @@ def main():
         ),
     )
     parser.add_argument(
+        "--unverified-alert-runs", type=int, default=_UNVERIFIED_ALERT_RUNS, metavar="N",
+        help=(
+            "Send one alert when a check that used to work has been UNVERIFIED for N "
+            "consecutive runs, e.g. because of a resolver fault or expired DNSSEC "
+            f"signatures. Use 0 to disable. Default: {_UNVERIFIED_ALERT_RUNS}"
+        ),
+    )
+    parser.add_argument(
         "--healthcheck-url", default=None, metavar="URL",
         help=(
             "healthchecks.io-compatible ping URL. Sent as an unconditional GET "
@@ -4526,6 +4689,7 @@ def main():
     notifications = process_state(
         domain, results_by_key, state, args.ntfy_url, now,
         ntfy_token=args.ntfy_token,
+        unverified_alert_runs=max(0, args.unverified_alert_runs),
     )
     state['last_run'] = now
     save_state(args.state_file, state)

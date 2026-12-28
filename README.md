@@ -55,7 +55,7 @@ The first run will create a `check_dns_state.json` file next to the script for t
 check_dns.py [-h] [--html] [--dkim-selectors LIST] [--permitted-cas LIST]
              [--state-file PATH] [--audit-log PATH]
              [--ntfy-url URL] [--ntfy-token TOKEN]
-             [--healthcheck-url URL]
+             [--unverified-alert-runs N] [--healthcheck-url URL]
              [--dane-strict] [--dane-self-hosted] [--dane-mx-limit N]
              [--list-providers]
              [domain]
@@ -114,6 +114,7 @@ python3 check_dns.py example.com --dkim-selectors protonmail3
 | `--audit-log`         | Path to an append-only JSON Lines log (one entry per run).              |
 | `--ntfy-url`          | ntfy topic URL for degradation / recovery alerts.                       |
 | `--ntfy-token`        | Bearer token for self-hosted ntfy with access control.                  |
+| `--unverified-alert-runs N` | Alert once when a check that used to work has been UNVERIFIED for N consecutive runs. `0` disables. Default: `4`. |
 | `--healthcheck-url`   | URL pinged unconditionally at the end of every run (dead man's switch). |
 | `--dane-strict`       | Grade a missing TLSA record as FAIL even where the provider offers no DANE and the domain owner has no available action. Default is WARNING. |
 | `--dane-self-hosted`  | Treat MX hosts outside the checked domain as zones you operate (e.g. `example.com` with MX `mail.example.net`). Forces TLSA publication guidance. |
@@ -151,6 +152,19 @@ A domain that publishes a null MX (`MX 0 .`, RFC 7505) is held to the settings t
 | DMARC  | `v=DMARC1; p=reject;` | WARNING for `p=quarantine`; FAIL for `p=none` or no record |
 
 Relaxed DMARC alignment is not reported for these domains, because they send nothing that needs aligning.
+
+## DNSSEC checking
+
+A signed zone only protects anything when its parent publishes a DS record for one of its keys, so the check compares the two:
+
+| Finding | Status |
+|---------|--------|
+| DS at the parent matches a published DNSKEY | PASS |
+| Neither DNSKEY nor DS | FAIL (not signed) |
+| DNSKEY but no DS | FAIL (resolvers treat the domain as unsigned) |
+| DS but no DNSKEY, or no DS matches a key | FAIL (validating resolvers can't resolve the domain) |
+
+The chain above the parent zone is not checked.
 
 ## DANE checking
 
@@ -242,7 +256,7 @@ www.example.com
 | `--cert-critical-days` (10) or fewer, or expired | FAIL |
 | Endpoint not reachable from this host | UNVERIFIED |
 
-The row's overall result is the worst result among its endpoints. An endpoint that can't be reached (timeout, connection refused, DNS failure) is graded **unverified**, not FAIL: on cloud hosts, outbound port 25 is often blocked, and that says nothing about the server. An endpoint that answers but serves no certificate, for example a server that doesn't offer STARTTLS, is a WARNING. Unverified results are ignored by alert state tracking, the same as for DNS lookup failures.
+The row's overall result is the worst result among its endpoints. An endpoint that can't be reached (timeout, connection refused, DNS failure) is graded **unverified**, not FAIL: on cloud hosts, outbound port 25 is often blocked, and that says nothing about the server. An endpoint that answers but serves no certificate, for example a server that doesn't offer STARTTLS, is a WARNING. Unverified results are handled by alert state tracking the same way as DNS lookup failures.
 
 The certificate isn't validated for trust (chain, hostname): a self-signed MX certificate pinned with DANE-EE is a legitimate setup, and its expiry still matters. Expiry has different consequences depending on where it happens:
 
@@ -267,7 +281,8 @@ State is persisted in a JSON file keyed by domain. On each run, every delivery-c
 - **Escalation** (amber → red within an episode that was already alerted): **one** further alert fires, marked `[ESCALATED]`. A certificate alerted at WARNING (21 days left) therefore alerts again when it reaches FAIL (10 days), instead of staying silent through the expiry. An episode escalates at most once, since red is the most severe status; going back to amber and red again doesn't repeat it.
 - **Recovery** (any non-green → green): alert fires on the first green result, but only if an alert was delivered for that episode. A non-green spell too short to alert on ends silently.
 - **Delivery failures**: an alert counts as sent only if the ntfy server accepts it (HTTP 2xx). If a degradation or escalation alert fails to send (network error, expired token, wrong topic URL), the episode is not marked as notified and the next run retries it. The terminal report lists each notification as sent, failed, or not sent (no `--ntfy-url`).
-- **Unverified** (a lookup returned SERVFAIL/REFUSED or timed out): the run continues and the check is shown as UNVERIFIED, but it is **ignored by state tracking**. It neither counts toward a degradation nor ends an episode, so a resolver hiccup never produces an alert. NXDOMAIN and NODATA remain authoritative "record absent" answers and are graded normally.
+- **Unverified** (a lookup returned SERVFAIL/REFUSED or timed out): the run continues and the check is shown as UNVERIFIED, but its stored status **does not change**. It neither counts toward a degradation nor ends an episode, so a resolver hiccup never produces a degradation alert. NXDOMAIN and NODATA remain authoritative "record absent" answers and are graded normally.
+- **Persistently unverified**: if checks that used to work stay UNVERIFIED for 4 consecutive runs (`--unverified-alert-runs`), one `[UNVERIFIED]` alert lists all of them, and one `[VERIFIED]` message follows when they can be checked again. This matters most for DNSSEC, because expired signatures make a validating resolver return SERVFAIL for everything. A check that has never been verified from this host doesn't alert.
 
 If no `--ntfy-url` is given, state is still tracked but no alerts are sent.
 

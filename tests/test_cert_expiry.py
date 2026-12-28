@@ -309,7 +309,7 @@ def test_unreachable_is_unverified_not_failure(fake_dns, endpoints):
     records, status, summary, suggestions = one_target(fake_dns, endpoints, 'unreachable')
     assert status == 'unknown'
     assert records[0].startswith('? web.example.com:443/tls [configured] — not reachable')
-    assert 'excluded from status tracking' in summary
+    assert 'does not count as a change of status' in summary
     assert suggestions == []
 
 
