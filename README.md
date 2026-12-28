@@ -13,7 +13,7 @@ It checks: **MX**, **SPF**, **DKIM**, **DMARC**, **MTA-STS**, **TLS-RPT**, **DNS
 
 ## Features
 
-- Twelve independent checks covering inbound MX, outbound authentication (SPF/DKIM/DMARC) and reverse DNS, transport security (MTA-STS, TLS-RPT, DNSSEC, DANE), certificate-issuance restrictions (CAA), TLS certificate expiry, and brand indicators (BIMI).
+- Twelve independent checks covering inbound MX, outbound authentication (SPF/DKIM/DMARC) and reverse DNS, transport security (MTA-STS, TLS-RPT, DNSSEC, DANE), certificate-issuance restrictions (CAA), TLS certificate expiry, and brand indicators (BIMI). An optional thirteenth checks SMTP TLS versions.
 - Pass / warning / fail output, plus **unverified** for checks that could not be completed because a lookup returned SERVFAIL or timed out, with a colour-coded terminal view and a self-contained HTML report (no external CSS, no JavaScript, no PHP — open it directly in a browser).
 - Every non-pass result includes concrete remediation steps citing the relevant RFC and example DNS records.
 - **TLS certificate expiry monitoring** for the domain's MX hosts and MTA-STS policy host, discovered automatically, plus any other endpoints you list (submission, IMAP, web, custom ports). See [Certificate expiry checking](#certificate-expiry-checking).
@@ -38,6 +38,7 @@ It checks: **MX**, **SPF**, **DKIM**, **DMARC**, **MTA-STS**, **TLS-RPT**, **DNS
 | Reverse DNS | RFC 1912 §2.1                  |
 | CAA      | RFC 6844, RFC 8659                |
 | TLS certificate expiry | RFC 5280 (validity), RFC 8461 §4.3 (MTA-STS), RFC 3207 (SMTP STARTTLS) |
+| SMTP TLS versions (`--tls-probe`) | RFC 8996, RFC 3207 |
 | BIMI     | BIMI Working Group / SVG Tiny P/S |
 
 ## Quick start
@@ -59,7 +60,7 @@ check_dns.py [-h] [--html] [--dkim-selectors LIST] [--permitted-cas LIST]
              [--ntfy-url URL] [--ntfy-token TOKEN]
              [--unverified-alert-runs N] [--healthcheck-url URL]
              [--dane-strict] [--dane-self-hosted] [--dane-mx-limit N]
-             [--list-providers]
+             [--tls-probe] [--list-providers]
              [domain]
 ```
 
@@ -126,6 +127,7 @@ python3 check_dns.py example.com --dkim-selectors protonmail3
 | `--no-cert-discovery` | Check only configured endpoints, not the MX hosts and MTA-STS policy host found in DNS. |
 | `--cert-warn-days N`  | WARNING at N days or fewer remaining. Default: `21`.                   |
 | `--cert-critical-days N` | FAIL at N days or fewer remaining; must be lower than the warning threshold. Default: `10`. |
+| `--tls-probe`         | Also check whether your own MX hosts accept TLS 1.0 or 1.1. Off by default. See [TLS version checking](#tls-version-checking). |
 | `--list-providers`    | Print the mail providers recognised by the DANE check and exit.         |
 
 ## SPF checking
@@ -293,6 +295,19 @@ The certificate isn't validated for trust (chain, hostname): a self-signed MX ce
 - **MX hosts:** senders enforcing MTA-STS reject an expired certificate (RFC 8461 §4.3), so mail stops arriving from them. DANE-EE senders ignore expiry by design (RFC 7672 §3.1.1).
 - **`mta-sts.` policy host:** new senders can't fetch the policy. Senders that already cached it keep using it until `max_age` runs out.
 
+## TLS version checking
+
+`--tls-probe` adds a check of the TLS versions your own MX hosts accept on port 25. It connects twice, because a normal connection only shows the best version both sides support: once offering TLS 1.2 and later, and once offering only 1.0 and 1.1.
+
+| Finding | Status |
+|---------|--------|
+| TLS 1.2 or later works; 1.0 and 1.1 are refused | PASS |
+| TLS 1.0 or 1.1 is also accepted | WARNING |
+| No STARTTLS, or TLS 1.2 or later doesn't work | FAIL |
+| Host unreachable, or the local OpenSSL can't offer the old versions | UNVERIFIED |
+
+It's off by default because a server that refuses old versions logs a failed handshake on every run. **Allowlist the monitoring host in fail2ban or similar before scheduling it.**
+
 ## Output
 
 ### Terminal
@@ -341,6 +356,8 @@ A typical cron entry (twice daily, with HTML report regeneration, alerts, audit 
 Two daily runs is the minimum cadence to make use of the two-strike alerting logic. The healthcheck ping notifies you if the cron itself silently breaks.
 
 ## Upgrading from an earlier version
+
+Several checks are stricter than before, so a domain that was green can turn amber or red and alert on the second run after upgrading. The likeliest causes are SPF lookups inside includes, `?all` or a missing `all`, a missing DS record, and DMARC report destinations that were never authorised. No state reset is needed: new checks record a baseline on their first run.
 
 The DANE check now grades some situations differently, so **delete `check_dns_state.json`** (or the entry for the affected domain) on first run after upgrading. Two cases change:
 

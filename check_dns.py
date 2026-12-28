@@ -22,6 +22,7 @@ import socket
 import ssl
 import sys
 import time
+import warnings
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 from pathlib import Path
@@ -249,7 +250,7 @@ def _validate_fetch_url(url: str) -> tuple:
 # email deliverability.
 # ---------------------------------------------------------------------------
 DELIVERY_CRITICAL_KEYS = {'mx', 'spf', 'dkim', 'dmarc', 'mta_sts', 'tls_rpt', 'dnssec', 'dane',
-                          'fcrdns', 'caa', 'cert_expiry'}
+                          'fcrdns', 'caa', 'cert_expiry', 'smtp_tls'}
 
 # ntfy priority integers (1=min … 5=max) and emoji tags per status
 _NTFY_PRIORITY = {'warn': '3', 'missing': '4', 'ok': '2', 'unknown': '2'}
@@ -4522,6 +4523,164 @@ def check_cert_expiry(domain, extra_targets=(), discover=True,
 
 
 # ---------------------------------------------------------------------------
+# SMTP TLS versions (--tls-probe)
+#
+# A normal connection only shows the best version both sides support, so
+# finding out whether TLS 1.0 or 1.1 is still accepted takes a second
+# connection that offers nothing newer. A well-configured server refuses it
+# and logs a handshake failure, which tools like fail2ban may count against
+# this host. That is why the check is opt-in.
+# ---------------------------------------------------------------------------
+
+def _tls_probe_context(legacy):
+    """Client context offering only TLS 1.0-1.1 if legacy, else only 1.2 and up."""
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    context.check_hostname = False
+    context.verify_mode    = ssl.CERT_NONE
+    if legacy:
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore', DeprecationWarning)
+            # OpenSSL 3 allows these versions only at security level 0.
+            context.set_ciphers('ALL:@SECLEVEL=0')
+            context.minimum_version = ssl.TLSVersion.TLSv1
+            context.maximum_version = ssl.TLSVersion.TLSv1_1
+    else:
+        context.minimum_version = ssl.TLSVersion.TLSv1_2
+    return context
+
+
+def _can_offer_legacy_tls():
+    """
+    True if the local OpenSSL is able to offer TLS 1.0 or 1.1.
+
+    Some builds have them removed. The handshake then fails on this side,
+    which must not be mistaken for the server refusing.
+    """
+    try:
+        client = _tls_probe_context(True).wrap_bio(ssl.MemoryBIO(), ssl.MemoryBIO())
+        client.do_handshake()
+    except ssl.SSLWantReadError:
+        return True             # a ClientHello was produced
+    except (ssl.SSLError, ValueError):
+        pass
+    return False
+
+
+def _probe_smtp_tls(host, legacy, port=25, timeout=10):
+    """
+    Try one STARTTLS handshake. Returns (outcome, detail):
+
+      'accepted'    — completed; detail is the TLS version
+      'refused'     — the server ended the handshake
+      'no_starttls' — STARTTLS is not offered
+      'unreachable' — no usable SMTP session, so nothing was learned
+    """
+    smtp = None
+    try:
+        smtp = smtplib.SMTP(host, port, timeout=timeout)
+        code, _ = smtp.ehlo()
+        if code != 250:
+            return 'unreachable', f"EHLO answered {code}"
+        if not smtp.has_extn('starttls'):
+            return 'no_starttls', 'STARTTLS is not offered'
+        code, reply = smtp.docmd('STARTTLS')
+        if code != 220:
+            return 'unreachable', f"STARTTLS answered {code}"
+    except (OSError, smtplib.SMTPException) as exc:
+        if smtp is not None:
+            smtp.close()
+        return 'unreachable', _sanitise_dns_value(str(exc), 120)
+
+    try:
+        with _tls_probe_context(legacy).wrap_socket(smtp.sock, server_hostname=host) as tls:
+            return 'accepted', tls.version()
+    except socket.timeout:
+        return 'unreachable', 'the TLS handshake timed out'
+    except (ssl.SSLError, ConnectionError) as exc:
+        return 'refused', _sanitise_dns_value(str(exc), 120)
+    except OSError as exc:
+        return 'unreachable', _sanitise_dns_value(str(exc), 120)
+    finally:
+        smtp.close()
+
+
+def _check_host_tls(host, can_offer_legacy):
+    """Returns (status, line) for one MX host."""
+    modern, detail = _probe_smtp_tls(host, legacy=False)
+    if modern == 'unreachable':
+        return 'unknown', f"? {host} — could not be checked: {detail}"
+    if modern == 'no_starttls':
+        return 'missing', f"✗ {host} — {detail}, so mail arrives unencrypted"
+
+    if not can_offer_legacy:
+        old, old_detail = 'unreachable', "this host's OpenSSL cannot offer them"
+    else:
+        old, old_detail = _probe_smtp_tls(host, legacy=True)
+
+    if modern == 'refused':
+        if old == 'accepted':
+            return 'missing', f"✗ {host} — supports nothing newer than {old_detail}"
+        return 'missing', f"✗ {host} — TLS 1.2 or later handshake failed: {detail}"
+    if old == 'accepted':
+        return 'warn', f"⚠ {host} — negotiates {detail}, but also accepts {old_detail}"
+    if old == 'refused':
+        return 'ok', f"✓ {host} — negotiates {detail}, refuses TLS 1.0 and 1.1"
+    return 'unknown', (
+        f"? {host} — negotiates {detail}; TLS 1.0 and 1.1 could not be tested: {old_detail}")
+
+
+def check_smtp_tls(domain, assume_self_hosted=False):
+    """
+    Check which TLS versions the domain's own MX hosts accept.
+
+    Old versions are a WARNING and not a FAIL: most senders use opportunistic
+    TLS, so one that supports nothing newer may fall back to plaintext if it is
+    refused. MX hosts run by a provider are skipped, as there is nothing the
+    domain owner can change.
+    """
+    hosts = _dedupe([host for _, host in _sorted_mx_hosts(domain)
+                     if assume_self_hosted or _mx_is_self_hosted(domain, host)])
+    if not hosts:
+        return (
+            ["No MX hosts inside this domain"],
+            "ok",
+            "No TLS versions to check: the domain has no MX hosts of its own.",
+            [],
+        )
+
+    can_offer_legacy = _can_offer_legacy_tls()
+    results  = [_check_host_tls(host, can_offer_legacy) for host in hosts[:5]]
+    records  = [line for _, line in results]
+    if len(hosts) > 5:
+        records.append(f"{len(hosts) - 5} further MX host(s) not checked")
+    status = max((s for s, _ in results), key=lambda s: _STATUS_SEVERITY[s])
+
+    if status == 'ok':
+        return records, status, "MX hosts accept TLS 1.2 or later only.", []
+    if status == 'unknown':
+        return records, status, (
+            "No TLS version problems found, but the check could not be completed from "
+            "this host."), [
+                "Outbound port 25 is often blocked. Compare from another host: openssl "
+                "s_client -starttls smtp -connect <mx host>:25"]
+    if status == 'warn':
+        return records, status, (
+            "At least one MX host still accepts TLS 1.0 or 1.1, which RFC 8996 "
+            "deprecates."), [
+                "Postfix: smtpd_tls_protocols = >=TLSv1.2 (3.6 and later), or "
+                "!SSLv2, !SSLv3, !TLSv1, !TLSv1.1 on older versions.",
+                "Check your logs first: a sender that supports nothing newer may "
+                "deliver in plaintext instead.",
+            ]
+    return records, status, (
+        "At least one MX host cannot receive mail over TLS 1.2 or later. Senders that "
+        "enforce MTA-STS or DANE will not deliver to it."), [
+            "Enable STARTTLS with TLS 1.2 and 1.3 on port 25.",
+            "Test with: openssl s_client -starttls smtp -connect <mx host>:25 -tls1_2",
+        ]
+
+
+# ---------------------------------------------------------------------------
 # State tracking, audit logging, and notifications
 # ---------------------------------------------------------------------------
 
@@ -5318,6 +5477,15 @@ def main():
         ),
     )
     parser.add_argument(
+        "--tls-probe", action="store_true",
+        help=(
+            "Also check whether your own MX hosts still accept TLS 1.0 or 1.1. Makes "
+            "up to two extra SMTP connections per host. A server that refuses old "
+            "versions logs a failed handshake each time, so allowlist this host in "
+            "fail2ban or similar first."
+        ),
+    )
+    parser.add_argument(
         "--list-providers", action="store_true",
         help=(
             "Print the mail providers recognised by the DANE check, with their known "
@@ -5382,6 +5550,10 @@ def main():
         )),
         ("BIMI Record",    "bimi",    lambda d: check_bimi(d)),
     ]
+
+    if args.tls_probe:
+        checks.insert(-1, ("SMTP TLS Versions", "smtp_tls", lambda d: check_smtp_tls(
+            d, assume_self_hosted=args.dane_self_hosted)))
 
     # Run all checks
     results_by_key = {}
