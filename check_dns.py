@@ -21,6 +21,7 @@ import smtplib
 import socket
 import ssl
 import sys
+import time
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 from pathlib import Path
@@ -31,6 +32,8 @@ import dns.exception
 import dns.flags
 import dns.message
 import dns.name
+import dns.query
+import dns.rcode
 import dns.rdata
 import dns.rdataclass
 import dns.rdatatype
@@ -271,6 +274,13 @@ _HTTP_HEADERS = {
 # wire, which is important when testing DNS changes with short TTLs.
 _resolver = dns.resolver.Resolver()
 _resolver.cache = None
+
+# As _resolver, but asks the upstream not to validate DNSSEC (the CD flag).
+# An answer here to a query that otherwise fails means validation is what failed.
+_cd_resolver = dns.resolver.Resolver()
+_cd_resolver.cache = None
+_cd_resolver.flags = dns.flags.RD | dns.flags.CD
+_cd_resolver.use_edns(0, dns.flags.DO, 1232)
 
 
 class DnsVerificationError(Exception):
@@ -2015,7 +2025,232 @@ def _ds_matches_dnskey(domain, ds_text, dnskey_text):
     return digest(owner + key.to_wire()).digest() == ds.digest
 
 
+# Remaining signature lifetime, as a share of the whole validity period, below
+# which re-signing looks overdue. A share is used because lifetimes vary from
+# about a day (online signers) to a month: a fixed 48 hours would always warn
+# on the former. Common signers renew with 20-50% left (BIND: 5 of 14 days).
+_RRSIG_WARN_SHARE     = 0.15
+_RRSIG_CRITICAL_SHARE = 0.05
+
+_MAX_NAMESERVERS = 8
+
+
+def _query_signatures(server_ip, name, rdtype, timeout=3):
+    """
+    Ask one authoritative server for a record set with its signatures.
+
+    Returns (has_records, signatures), where signatures are the RRSIG rdata
+    covering rdtype. Returns (False, []) for an absent record or a referral.
+    Raises OSError or DNSException if there is no usable answer.
+    """
+    query = dns.message.make_query(name, rdtype, want_dnssec=True, payload=1232)
+    query.flags &= ~dns.flags.RD
+    response, _ = dns.query.udp_with_fallback(query, server_ip, timeout=timeout)
+    if response.rcode() not in (dns.rcode.NOERROR, dns.rcode.NXDOMAIN):
+        raise dns.exception.DNSException(f"answered {dns.rcode.to_text(response.rcode())}")
+    return _signatures_in(response, name, rdtype)
+
+
+def _signatures_in(response, name, rdtype):
+    """Extract (has_records, signatures) for one name and type from a response."""
+    owner, wanted = dns.name.from_text(name), dns.rdatatype.from_text(rdtype)
+    has_records, signatures = False, []
+    for rrset in response.answer:
+        if rrset.name != owner:
+            continue
+        if rrset.rdtype == wanted:
+            has_records = True
+        elif rrset.rdtype == dns.rdatatype.RRSIG:
+            signatures.extend(sig for sig in rrset if sig.type_covered == wanted)
+    return has_records, signatures
+
+
+def _validation_is_failing(name, rdtype):
+    """
+    True if a lookup that failed succeeds once DNSSEC validation is turned off,
+    which means the resolver rejected the signatures.
+
+    The normal lookup is repeated last, so that a fault which clears by itself
+    in the meantime is not blamed on DNSSEC.
+    """
+    try:
+        _cd_resolver.resolve(name, rdtype, raise_on_no_answer=False)
+    except dns.resolver.NXDOMAIN:
+        pass
+    except (dns.exception.DNSException, OSError):
+        return False
+    try:
+        get_dns_records(name, rdtype)
+    except DnsVerificationError:
+        return True
+    return False
+
+
+def _signed_names(domain):
+    """The (name, type) record sets whose signatures matter for mail."""
+    names = [(domain, 'DNSKEY'), (domain, 'SOA'), (domain, 'MX')]
+    for _, host in _sorted_mx_hosts(domain)[:5]:
+        if _mx_is_self_hosted(domain, host):
+            names.append((f"_25._tcp.{host}", 'TLSA'))
+    return names
+
+
+def _grade_signatures(answers, now):
+    """
+    Grade the signatures one server returned.
+
+    answers: list of (name, rdtype, signatures) for record sets that exist.
+    Returns (status, text). A record set counts as signed until its
+    longest-lived valid signature expires, because one is enough.
+    """
+    worst = ('ok', None, '')
+    for name, rdtype, signatures in answers:
+        what = f"{rdtype} at {name}"
+        current = [s for s in signatures if s.inception <= now < s.expiration]
+        if not signatures:
+            return 'missing', f"{what} is not signed"
+        if not current:
+            newest = max(signatures, key=lambda s: s.expiration)
+            if newest.expiration <= now:
+                return 'missing', f"signature on {what} EXPIRED {_utc(newest.expiration)}"
+            return 'missing', (f"signature on {what} is not valid until "
+                               f"{_utc(newest.inception)}")
+        best  = max(current, key=lambda s: s.expiration)
+        share = (best.expiration - now) / (best.expiration - best.inception)
+        if worst[1] is None or share < worst[1]:
+            status = ('missing' if share < _RRSIG_CRITICAL_SHARE else
+                      'warn' if share < _RRSIG_WARN_SHARE else 'ok')
+            worst = (status, share, (
+                f"earliest signature expiry {_utc(best.expiration)} "
+                f"({(best.expiration - now) / 3600:.0f}h left, {share:.0%} of its "
+                f"lifetime; {what})"))
+    return worst[0], worst[2]
+
+
+def _utc(timestamp):
+    return datetime.fromtimestamp(timestamp, timezone.utc).strftime('%Y-%m-%d %H:%M UTC')
+
+
+def _check_signatures(domain):
+    """
+    Check signature lifetimes on every authoritative server of a signed zone.
+
+    The servers are asked directly because a validating resolver hides expired
+    signatures behind SERVFAIL, a caching one can return old ones, and one
+    stale secondary only breaks the domain for some users. If none can be
+    reached (outbound port 53 blocked), the resolver is asked instead.
+
+    Returns (lines, status, server_count), with status 'unknown' if no
+    signature could be read. May raise DnsVerificationError.
+    """
+    names = _signed_names(domain)
+    now   = time.time()
+    lines, statuses = [], []
+
+    for host in sorted({r.rstrip('.').lower() for r in get_dns_records(domain, 'NS')}
+                       )[:_MAX_NAMESERVERS]:
+        try:
+            addresses = get_dns_records(host, 'A') + get_dns_records(host, 'AAAA')
+        except DnsVerificationError as exc:
+            lines.append(f"? {host}: address lookup failed: {exc.reason}")
+            continue
+        error = "no address record"
+        for address in addresses[:2]:
+            try:
+                answers = []
+                for name, rdtype in names:
+                    has_records, signatures = _query_signatures(address, name, rdtype)
+                    if has_records:
+                        answers.append((name, rdtype, signatures))
+            except (OSError, dns.exception.DNSException) as exc:
+                error = _sanitise_dns_value(str(exc), 120) or type(exc).__name__
+                continue
+            if not answers:
+                error = "returned no records for this zone"
+                continue
+            status, text = _grade_signatures(answers, now)
+            symbol = {'ok': '✓', 'warn': '⚠', 'missing': '✗'}[status]
+            lines.append(f"{symbol} {host}: {text}")
+            statuses.append(status)
+            break
+        else:
+            lines.append(f"? {host}: could not be checked: {error}")
+
+    if not statuses:
+        answers = []
+        for name, rdtype in names:
+            try:
+                response = _cd_resolver.resolve(name, rdtype, raise_on_no_answer=False).response
+            except (dns.exception.DNSException, OSError):
+                continue
+            has_records, signatures = _signatures_in(response, name, rdtype)
+            # Some resolvers strip signatures, so none here proves nothing.
+            if has_records and signatures:
+                answers.append((name, rdtype, signatures))
+        if not answers:
+            return lines, 'unknown', 0
+        status, text = _grade_signatures(answers, now)
+        lines.append(f"Resolver (no authoritative server could be reached): {text}")
+        return lines, status, 1
+
+    return lines, max(statuses, key=lambda s: _STATUS_SEVERITY[s]), len(statuses)
+
+
 def check_dnssec(domain):
+    """
+    Check the zone's chain to its parent, then its signature lifetimes.
+
+    A lookup that fails only while DNSSEC validation is on is a DNSSEC fault,
+    not a resolver fault, so it is graded FAIL rather than unverified.
+    """
+    try:
+        records, status, summary, suggestions = _check_dnssec_chain(domain)
+        if status != 'ok':
+            return records, status, summary, suggestions
+        lines, sig_status, servers = _check_signatures(domain)
+    except DnsVerificationError as exc:
+        if not _validation_is_failing(exc.name, exc.record_type):
+            raise
+        return (
+            [str(exc), "The same lookup succeeds with DNSSEC validation turned off"],
+            "missing",
+            "DNSSEC validation is failing for this domain, so it is unreachable for "
+            "anyone using a validating resolver.",
+            [
+                "Check for expired signatures and a mismatched DS record: "
+                "delv yourdomain.com, or https://dnsviz.net/",
+                "Compare: dig yourdomain.com SOA, then the same with +cd",
+                "If you cannot fix signing quickly, removing the DS record at your "
+                "registrar makes the domain unsigned but reachable.",
+            ],
+        )
+
+    records = records + lines
+    if sig_status == 'ok':
+        return records, 'ok', (
+            f"{summary} Signatures are current on the {servers} server(s) checked."), []
+    if sig_status == 'unknown':
+        return records, 'unknown', (
+            "The zone's keys and DS record match, but its signatures could not be "
+            "read, so their expiry is unverified."), [
+                "Check that this host can reach the zone's name servers on port 53 "
+                "(UDP and TCP)."]
+    if sig_status == 'warn':
+        summary = ("DNSSEC signatures are close to expiry and have not been renewed. "
+                   "When they expire, validating resolvers stop resolving this domain.")
+    else:
+        summary = ("DNSSEC signatures are missing, expired or about to expire on at "
+                   "least one authoritative server. Validating resolvers reject its "
+                   "answers.")
+    return records, sig_status, summary, [
+        "Check that the signer is running and can write to the zone, then re-sign it.",
+        "If only some servers are affected, zone transfers to them have stopped: "
+        "compare the SOA serial on each one.",
+        "Inspect a signature with: dig +dnssec SOA yourdomain.com @<name server>",
+    ]
+
+
+def _check_dnssec_chain(domain):
     """
     Check that the domain is signed and that the parent zone vouches for it.
 

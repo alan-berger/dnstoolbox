@@ -171,6 +171,18 @@ A signed zone only protects anything when its parent publishes a DS record for o
 
 The chain above the parent zone is not checked.
 
+If the chain is intact, the check then reads the signatures (RRSIG) on the zone's DNSKEY, SOA, MX and TLSA records from **each authoritative server** and grades how much of their lifetime is left. Signers use lifetimes from about a day to a month, so the thresholds are a share of the lifetime, not a number of hours:
+
+| Finding | Status |
+|---------|--------|
+| 15% or more of the lifetime left on every server | PASS |
+| Less than 15% left | WARNING |
+| Less than 5% left, expired, or a record is unsigned | FAIL |
+| A lookup fails, but works with DNSSEC validation turned off | FAIL |
+| No signatures could be read | UNVERIFIED |
+
+This needs outbound port 53 to the zone's name servers. If that's blocked, the check asks the configured resolver instead and says so. MX hosts in other zones are not covered.
+
 ## DANE checking
 
 DANE is the most involved check in the tool, because a correct answer depends on facts the DNS alone does not make obvious.

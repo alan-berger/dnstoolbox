@@ -42,6 +42,10 @@ def _servfail():
     return dns.resolver.NoNameservers()
 
 
+def _no_answer(*_args, **_kw):
+    raise dns.exception.Timeout()
+
+
 def make_resolver(table):
     """
     table maps (name, rdtype) -> list of record strings, or an exception
@@ -61,6 +65,9 @@ def make_resolver(table):
 def fake_dns(monkeypatch):
     def install(table):
         monkeypatch.setattr(check_dns._resolver, 'resolve', make_resolver(table))
+        # Nothing answers by default, so DNSSEC tests never reach the network.
+        monkeypatch.setattr(check_dns._cd_resolver, 'resolve', _no_answer)
+        monkeypatch.setattr(check_dns, '_query_signatures', _no_answer)
     return install
 
 
