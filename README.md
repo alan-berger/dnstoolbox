@@ -140,6 +140,18 @@ The SPF check follows `include:` and `redirect=` targets and grades what happens
 
 Targets containing macros (`%{i}` and so on) depend on the message being checked, so they are noted and not followed. The separate RFC 7208 limit on void lookups is not checked.
 
+## Domains that handle no email
+
+A domain that publishes a null MX (`MX 0 .`, RFC 7505) is held to the settings that suit a parked domain:
+
+| Record | Expected | Otherwise |
+|--------|----------|-----------|
+| MX     | Only the null MX | WARNING if other MX records are published with it |
+| SPF    | `v=spf1 -all` | WARNING for `~all` or `?all`; FAIL for `+all` or no record |
+| DMARC  | `v=DMARC1; p=reject;` | WARNING for `p=quarantine`; FAIL for `p=none` or no record |
+
+Relaxed DMARC alignment is not reported for these domains, because they send nothing that needs aligning.
+
 ## DANE checking
 
 DANE is the most involved check in the tool, because a correct answer depends on facts the DNS alone does not make obvious.

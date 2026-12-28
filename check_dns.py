@@ -782,6 +782,28 @@ def _validate_spf_ip_literals(spf):
 
 def check_mx(domain):
     mx_records = get_dns_records(domain, 'MX')
+    null_count = sum(_is_null_mx(r) for r in mx_records)
+    if mx_records and null_count == len(mx_records):
+        return (
+            mx_records,
+            "ok",
+            "The domain publishes a null MX (RFC 7505), so it deliberately accepts "
+            "no email.",
+            [],
+        )
+    if null_count:
+        return (
+            mx_records,
+            "warn",
+            "A null MX is published alongside other MX records. RFC 7505 §3 does "
+            "not allow this, and senders may handle it differently.",
+            [
+                "If the domain receives email, delete the null MX (the record "
+                "whose target is '.').",
+                "If it does not, delete every other MX record.",
+                "Verify with: dig MX yourdomain.com",
+            ],
+        )
     if mx_records:
         return (
             mx_records,
@@ -812,7 +834,11 @@ def check_spf(domain):
             "missing",
             "No SPF record found. Any mail server can send email claiming to be "
             "from this domain without being rejected by SPF.",
-            [
+            _null_mx_suggestions(domain, [
+                "This domain publishes a null MX. If it sends no mail either, "
+                "publish this TXT record at the domain root: v=spf1 -all",
+                "Verify publication with: dig TXT yourdomain.com | grep spf",
+            ]) or [
                 "Create a DNS TXT record at your domain root containing your SPF policy. "
                 "A typical starting point: v=spf1 include:_spf.yourprovider.com ~all",
                 "Replace the include: value with the mechanism your mail provider "
@@ -954,6 +980,22 @@ def check_spf(domain):
             ],
         )
 
+    # Softfail is a reasonable choice for a domain that sends mail. One that
+    # publishes a null MX has no legitimate senders to protect.
+    if trace.default == '~' and _has_null_mx(domain):
+        return (
+            records,
+            "warn",
+            "The domain publishes a null MX (RFC 7505), but its SPF record only "
+            f"softfails unlisted senders ({trace.source}).",
+            [
+                "If the domain sends no mail, publish exactly: v=spf1 -all",
+                "If it does send mail, remove the null MX and publish a real one: "
+                "receivers may reject mail from a domain that cannot receive "
+                "replies (RFC 7505 §4.2).",
+            ],
+        )
+
     result = "fail (-all)" if trace.default == '-' else "softfail (~all)"
     return (
         records,
@@ -1010,10 +1052,33 @@ def _dkim_key_state(record):
     return 'revoked' if tags['p'] == '' else 'live'
 
 
+def _is_null_mx(record):
+    """True if an 'MX' record value is a null MX (RFC 7505: '0 .')."""
+    return record.split()[-1:] == ['.']
+
+
 def _has_null_mx(domain):
-    """True if the domain publishes only a null MX (RFC 7505: '0 .')."""
+    """
+    True if the domain publishes only a null MX (RFC 7505: '0 .').
+
+    Raises DnsVerificationError if the MX lookup fails. Callers whose grade
+    depends on the answer should let that propagate.
+    """
     mx = get_dns_records(domain, 'MX')
-    return bool(mx) and all(r.split()[-1] == '.' for r in mx)
+    return bool(mx) and all(_is_null_mx(r) for r in mx)
+
+
+def _null_mx_suggestions(domain, suggestions):
+    """
+    Return 'suggestions' if the domain publishes a null MX, else None.
+
+    For use where the grade is FAIL either way and only the advice differs, so
+    a failed MX lookup must not turn a known problem into 'unverified'.
+    """
+    try:
+        return suggestions if _has_null_mx(domain) else None
+    except DnsVerificationError:
+        return None
 
 
 _DKIM_STATE_NOTE = {
@@ -1141,6 +1206,14 @@ def _dkim_only_revoked(domain, all_records, revoked):
     )
 
 
+_DMARC_NULL_MX_ADVICE = [
+    "This domain publishes a null MX. If it sends no mail either, there is nothing "
+    "to monitor first: publish v=DMARC1; p=reject; at _dmarc.yourdomain.com.",
+    "Pair it with v=spf1 -all at the domain root.",
+    "Verify with: dig TXT _dmarc.yourdomain.com",
+]
+
+
 def _dmarc_not_fully_enforced(tags):
     """
     Return why the published p= policy is not applied in full, or None.
@@ -1166,7 +1239,7 @@ def check_dmarc(domain):
             "missing",
             "No DMARC record found. Without DMARC, SPF and DKIM results cannot be "
             "used to protect against direct domain spoofing.",
-            [
+            _null_mx_suggestions(domain, _DMARC_NULL_MX_ADVICE) or [
                 "Start with a monitoring-only record to observe traffic without "
                 "affecting delivery: v=DMARC1; p=none; rua=mailto:dmarc@yourdomain.com",
                 "The rua= address will receive aggregate XML reports from receiving "
@@ -1231,7 +1304,7 @@ def check_dmarc(domain):
             "missing",
             "DMARC policy is 'none' — monitoring mode only. Unauthenticated or "
             "spoofed mail will still be delivered to recipients.",
-            [
+            _null_mx_suggestions(domain, _DMARC_NULL_MX_ADVICE) or [
                 "Review your DMARC aggregate reports (sent to the rua= address) to "
                 "identify all legitimate mail flows before enforcing.",
                 "Change p=none to p=quarantine as the next step — this routes "
@@ -1261,6 +1334,30 @@ def check_dmarc(domain):
                     "Verify with: dig TXT _dmarc.yourdomain.com",
                 ],
             )
+
+        # Strict p=reject passes whatever the MX says, so skip the lookup there.
+        strict_reject = policy == "reject" and aspf == adkim == "s"
+        if not strict_reject and _has_null_mx(domain):
+            if policy == "quarantine":
+                return (
+                    records,
+                    "warn",
+                    "The domain publishes a null MX (RFC 7505), but its DMARC policy "
+                    "is p=quarantine. With no legitimate mail to protect, spoofed "
+                    "mail can be rejected outright.",
+                    _DMARC_NULL_MX_ADVICE,
+                )
+            # Alignment mode is irrelevant when nothing legitimate is sent. A
+            # weaker subdomain policy is not, so that falls through.
+            if all(tags.get(tag, 'reject') == 'reject' for tag in ('sp', 'np')):
+                return (
+                    records,
+                    "ok",
+                    "DMARC rejects all mail claiming to be from this domain "
+                    "(p=reject), which is the recommended policy for a domain that "
+                    "publishes a null MX (RFC 7505).",
+                    [],
+                )
 
         action = "rejected outright" if policy == "reject" else "sent to quarantine"
         if aspf == "s" and adkim == "s":
