@@ -74,6 +74,36 @@ def test_status_line_unchanged_without_sp(fake_dns):
 
 
 # ---------------------------------------------------------------------------
+# Policies that are published but not fully applied
+# ---------------------------------------------------------------------------
+
+STRICT = 'aspf=s; adkim=s'
+
+
+@pytest.mark.parametrize('policy, tag, weaker', [
+    ('reject', 't=y', 'p=quarantine'),
+    ('reject', 'T=Y', 'p=quarantine'),
+    ('quarantine', 't=y', 'p=none'),
+    ('reject', 'pct=0', 'p=quarantine'),
+    ('reject', 'pct=99', 'p=quarantine'),
+])
+def test_partly_applied_policy_warns(fake_dns, policy, tag, weaker):
+    _, status, summary, _ = run(fake_dns, f'v=DMARC1; p={policy}; {tag}; {STRICT}')
+    assert status == 'warn'
+    assert weaker in summary
+    assert 'Strong DMARC enforcement' not in summary
+
+
+@pytest.mark.parametrize('tag', ['t=n', 'pct=100', 't=maybe', 'pct=abc', 'pct=', 'pct=-1'])
+def test_default_or_invalid_values_do_not_warn(fake_dns, tag):
+    assert run(fake_dns, f'v=DMARC1; p=reject; {tag}; {STRICT}')[1] == 'ok'
+
+
+def test_testing_flag_does_not_soften_p_none(fake_dns):
+    assert run(fake_dns, 'v=DMARC1; p=none; t=y')[1] == 'missing'
+
+
+# ---------------------------------------------------------------------------
 # Record validity (RFC 7489 §6.6.3)
 # ---------------------------------------------------------------------------
 

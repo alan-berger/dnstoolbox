@@ -30,7 +30,7 @@ It checks: **MX**, **SPF**, **DKIM**, **DMARC**, **MTA-STS**, **DNSSEC**, **DANE
 | MX       | RFC 5321, RFC 7505 (null MX)      |
 | SPF      | RFC 7208                          |
 | DKIM     | RFC 6376                          |
-| DMARC    | RFC 7489                          |
+| DMARC    | RFC 7489, RFC 9989 (`t=`, removal of `pct=`) |
 | MTA-STS  | RFC 8461                          |
 | DNSSEC   | RFC 4033, 4034, 4035              |
 | DANE     | RFC 6698, RFC 7671, RFC 7672 (SMTP DANE) |

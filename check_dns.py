@@ -1141,6 +1141,23 @@ def _dkim_only_revoked(domain, all_records, revoked):
     )
 
 
+def _dmarc_not_fully_enforced(tags):
+    """
+    Return why the published p= policy is not applied in full, or None.
+
+    t=y (RFC 9989 §4.7) asks receivers to apply the policy one level down:
+    reject becomes quarantine, quarantine becomes none. pct= (RFC 7489 §6.3)
+    did a similar job and was removed by RFC 9989, so receivers now disagree
+    about it. An invalid value of either is ignored, as receivers do.
+    """
+    if tags.get('t') == 'y':
+        return "t=y marks the policy as being tested"
+    pct = tags.get('pct', '')
+    if re.fullmatch(r'[0-9]{1,3}', pct) and int(pct) < 100:
+        return f"pct={int(pct)} limits the policy to {int(pct)}% of failing mail"
+    return None
+
+
 def check_dmarc(domain):
     dmarc_records = get_dns_records(f"_dmarc.{domain}", 'TXT')
     if not dmarc_records:
@@ -1227,6 +1244,24 @@ def check_dmarc(domain):
         )
 
     if policy in ("quarantine", "reject"):
+        partial = _dmarc_not_fully_enforced(tags)
+        if partial:
+            weaker = "quarantine" if policy == "reject" else "none"
+            return (
+                records,
+                "warn",
+                f"DMARC publishes p={policy}, but {partial}. Depending on which "
+                f"DMARC version they implement, some receivers will treat "
+                f"spoofed mail as p={weaker}.",
+                [
+                    "Once your aggregate reports show legitimate mail passing, remove "
+                    "the t= or pct= tag so the policy applies in full.",
+                    "pct= was removed from DMARC by RFC 9989: receivers that follow it "
+                    "ignore the tag and apply the full policy. Use t=y for testing.",
+                    "Verify with: dig TXT _dmarc.yourdomain.com",
+                ],
+            )
+
         action = "rejected outright" if policy == "reject" else "sent to quarantine"
         if aspf == "s" and adkim == "s":
             return (
