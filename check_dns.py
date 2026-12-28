@@ -304,16 +304,17 @@ def _rdata_value(rdata):
     return rdata.to_text()
 
 
-def get_dns_records(domain, record_type):
+def get_dns_records(domain, record_type, max_len=_MAX_DNS_VALUE_LEN):
     """
-    Return the sanitised record values for (domain, record_type).
+    Return the sanitised record values for (domain, record_type), each capped
+    at max_len characters.
 
     Returns [] only when the record is authoritatively absent (NXDOMAIN or
     NODATA). Raises DnsVerificationError when no usable answer was obtained.
     """
     try:
         answers = _resolver.resolve(domain, record_type)
-        return [_sanitise_dns_value(_rdata_value(rdata)) for rdata in answers]
+        return [_sanitise_dns_value(_rdata_value(rdata), max_len) for rdata in answers]
     except (dns.resolver.NoAnswer, dns.resolver.NXDOMAIN):
         return []
     except dns.resolver.NoNameservers as exc:
@@ -589,9 +590,8 @@ def _count_spf_lookups(spf):
     Zero-cost: ip4, ip6, all, exp=, and the v=spf1 version tag. ip4:/ip6:
     address literals never count regardless of their content.
 
-    Counts the top-level record only — does NOT recurse into include:/redirect=
-    targets, so the true effective total across the full evaluation tree can be
-    higher than the figure reported here.
+    Counts the terms of the given text only and does not follow include: or
+    redirect=. _trace_spf() applies it term by term to total the whole tree.
     """
     lookup_prefixes = ('include:', 'exists:', 'redirect=')
     count = 0
@@ -608,6 +608,128 @@ def _count_spf_lookups(spf):
         elif low == 'ptr' or low.startswith('ptr:'):
             count += 1
     return count
+
+
+# The 10-lookup limit applies to the whole include:/redirect= tree. Counting
+# continues past it, so the report can say how far over a record is, but stops
+# here so a hostile record cannot cause unbounded queries.
+_SPF_TRACE_MAX_LOOKUPS = 50
+
+# Largest possible TXT RDATA. SPF is analysed at full length because the
+# display cap would cut off the end of a long record, where 'all' lives.
+_SPF_MAX_LEN = 65535
+
+
+def _get_spf_records(name):
+    """
+    Return the SPF records at 'name', untruncated.
+
+    RFC 7208 §4.5: the version section must be exactly 'v=spf1', followed by a
+    space or the end of the record, so 'v=spf10' is not SPF.
+    """
+    return [r for r in get_dns_records(name, 'TXT', max_len=_SPF_MAX_LEN)
+            if r.lower().split(' ', 1)[0] == 'v=spf1']
+
+
+class _SpfTrace:
+    """
+    What a receiver could encounter when evaluating an SPF record.
+
+    default : result for a sender no other mechanism lists: '-', '~', '?' or
+              '+', or None if it could not be determined
+    source  : where that default comes from, for display
+    lookups : DNS-querying terms across the whole tree (RFC 7208 §4.6.4)
+    errors  : problems below the top level that cause a PermError
+    notes   : targets that could not be followed
+    failure : the DnsVerificationError that cut the trace short, if any
+    """
+
+    def __init__(self):
+        self.default = None
+        self.source  = ''
+        self.lookups = 0
+        self.errors  = []
+        self.notes   = []
+        self.failure = None
+
+
+def _trace_spf(domain, spf):
+    """
+    Follow an SPF record through its include: and redirect= targets.
+
+    Assumes a sender that no a/mx/ip4/ip6/ptr/exists mechanism matches, which
+    is the case that matters for spoofing and also the one that costs the most
+    lookups. An include: whose target passes everyone therefore ends the
+    evaluation, exactly as an 'all' with the same qualifier would.
+
+    Not modelled: void lookups, the per-mx address limit, and macros in
+    targets (their value depends on the message being checked).
+    """
+    trace = _SpfTrace()
+    cache = {}
+
+    def follow(kind, target, path):
+        """Evaluate an include:/redirect= target. Returns (default, source)."""
+        name = target.rstrip('.').lower()
+        shown = f"{kind}{_sanitise_dns_value(target, 253)}"
+        if '%' in name:
+            trace.notes.append(f"{shown} uses macros and was not followed")
+            return None, shown
+        if not name:
+            trace.errors.append(f"{kind} has no target")
+            return None, shown
+        if name in path:
+            trace.errors.append(f"{shown} loops back to a record already being evaluated")
+            return None, shown
+        if trace.failure is not None or trace.lookups > _SPF_TRACE_MAX_LOOKUPS:
+            return None, shown
+        if name not in cache:
+            try:
+                cache[name] = _get_spf_records(name)
+            except DnsVerificationError as exc:
+                trace.failure = exc
+                return None, shown
+            except (dns.exception.DNSException, UnicodeError):
+                trace.errors.append(f"{shown} is not a valid domain name")
+                return None, shown
+        found = cache[name]
+        if len(found) != 1:
+            trace.errors.append(
+                f"{shown} has {len(found) or 'no'} SPF record{'s' if len(found) > 1 else ''}")
+            return None, shown
+        return walk(name, found[0], path | {name})
+
+    def walk(name, record, path):
+        """Evaluate one record left to right. Returns (default, source)."""
+        redirect = None
+        for term in record.split()[1:]:
+            qualifier, bare = (term[0], term[1:]) if term[0] in '+-~?' else ('+', term)
+            low = bare.lower()
+            if low == 'all':
+                # Always matches, so later terms and any redirect= are ignored
+                # (RFC 7208 §5.1).
+                return qualifier, f"'{term}' in the record at {name}"
+            if low.startswith('redirect='):
+                redirect = bare[len('redirect='):]
+                continue
+            trace.lookups += _count_spf_lookups(term)
+            if trace.lookups > _SPF_TRACE_MAX_LOOKUPS:
+                return None, name
+            if low.startswith('include:'):
+                default, source = follow('include:', bare[len('include:'):], path)
+                if default == '+':
+                    return qualifier, source
+        if redirect is not None:
+            trace.lookups += 1
+            return follow('redirect=', redirect, path)
+        # RFC 7208 §4.7: no match and no redirect= behaves like '?all'.
+        return '?', f"no 'all' term in the record at {name}"
+
+    top = domain.rstrip('.').lower()
+    trace.default, trace.source = walk(top, spf, frozenset({top}))
+    trace.errors = list(dict.fromkeys(trace.errors))
+    trace.notes  = list(dict.fromkeys(trace.notes))
+    return trace
 
 
 def _validate_spf_ip_literals(spf):
@@ -683,8 +805,7 @@ def check_mx(domain):
 
 
 def check_spf(domain):
-    txt_records = get_dns_records(domain, 'TXT')
-    spf_records = [r for r in txt_records if r.startswith('v=spf1')]
+    spf_records = _get_spf_records(domain)
     if not spf_records:
         return (
             ["No SPF record found"],
@@ -702,20 +823,62 @@ def check_spf(domain):
             ],
         )
 
+    if len(spf_records) > 1:
+        return (
+            [_sanitise_dns_value(r) for r in spf_records],
+            "missing",
+            f"{len(spf_records)} SPF records are published at {domain}. When more "
+            "than one exists, receivers return PermError (RFC 7208 §4.5), so the "
+            "domain effectively has no working SPF policy.",
+            [
+                "Merge the records into a single TXT record containing every "
+                "mechanism you need and one 'all' term at the end, then delete "
+                "the others.",
+                "Verify with: dig TXT yourdomain.com (exactly one answer should "
+                "begin with v=spf1).",
+            ],
+        )
+
     spf = spf_records[0]
-    lookup_count = _count_spf_lookups(spf)
+    trace = _trace_spf(domain, spf)
+    lookup_count = trace.lookups
+    lookup_text = (f"more than {_SPF_TRACE_MAX_LOOKUPS}"
+                   if lookup_count > _SPF_TRACE_MAX_LOOKUPS else str(lookup_count))
     ip_errors = _validate_spf_ip_literals(spf)
-    records = [spf, f"DNS Lookups: {lookup_count}/10"]
+    records = [_sanitise_dns_value(spf), f"DNS Lookups: {lookup_text}/10"]
     for err in ip_errors:
         records.append(f"Syntax: {err}")
+    records.extend(f"PermError: {err}" for err in trace.errors)
+    records.extend(f"Note: {note}" for note in trace.notes)
+    if trace.failure is not None:
+        records.append(f"Incomplete: {trace.failure}")
+
+    # Problems that are certain are graded first. A failed lookup further down
+    # the tree must not hide them behind 'unverified'.
+    if trace.default == '+':
+        return (
+            records,
+            "missing",
+            "SPF authorises every server on the internet to send as this domain: "
+            f"{trace.source} passes any sender. Spoofed mail passes SPF, and "
+            "DMARC too when the envelope domain is aligned.",
+            [
+                "Replace the permissive 'all' with -all (or ~all while testing). A "
+                "bare 'all' with no qualifier means +all.",
+                "If it comes from an include: or redirect= target, remove that term "
+                "or ask its operator to correct their record.",
+                "List only the servers that send your mail, then verify with: "
+                "dig TXT yourdomain.com | grep spf",
+            ],
+        )
 
     if lookup_count > 10:
         return (
             records,
             "warn",
-            f"SPF record has {lookup_count} DNS lookups, exceeding the RFC 7208 "
-            "limit of 10. Receiving servers may discard the record entirely, "
-            "allowing spoofed mail to pass SPF checks.",
+            f"SPF needs {lookup_text} DNS lookups including nested includes, "
+            "exceeding the RFC 7208 limit of 10. Receivers that reach the limit "
+            "return PermError, so legitimate mail can fail SPF.",
             [
                 "Use an SPF flattening tool (e.g. dmarcian SPF Surveyor, mxtoolbox) "
                 "to resolve include: chains into direct IP ranges, reducing lookup "
@@ -748,11 +911,55 @@ def check_spf(domain):
             ],
         )
 
+    if trace.errors:
+        return (
+            records,
+            "warn",
+            f"{len(trace.errors)} include: or redirect= target(s) cannot be "
+            "evaluated. Receivers that reach one return PermError (RFC 7208 §5.2, "
+            "§6.1), so legitimate mail can fail SPF.",
+            [
+                "Remove or correct each target listed above. A target with no SPF "
+                "record is often left over from a provider you no longer use.",
+                "Check a target with: dig TXT <target> | grep spf",
+            ],
+        )
+
+    if trace.default == '?':
+        return (
+            records,
+            "warn",
+            "SPF takes no position on servers it does not list: "
+            f"{trace.source} gives a neutral result, so spoofed mail is not "
+            "failed by SPF.",
+            [
+                "End the record with ~all (softfail) while testing, then -all "
+                "(hardfail) once every legitimate sender is covered.",
+                "Verify the published record with: dig TXT yourdomain.com | grep spf",
+            ],
+        )
+
+    if trace.failure is not None:
+        raise trace.failure
+
+    if trace.default is None:
+        return (
+            records,
+            "unknown",
+            "The policy for unlisted senders could not be determined, because it "
+            f"depends on {trace.source}, whose value changes with each message.",
+            [
+                "Test the record with a real sender address using an SPF "
+                "evaluator that expands macros.",
+            ],
+        )
+
+    result = "fail (-all)" if trace.default == '-' else "softfail (~all)"
     return (
         records,
         "ok",
-        f"SPF record is valid with {lookup_count} DNS lookup(s) "
-        "(limit is 10, RFC 7208). Authorised senders are correctly defined.",
+        f"SPF record is valid with {lookup_count} DNS lookup(s) including nested "
+        f"includes (limit is 10, RFC 7208). Senders it does not list get {result}.",
         [],
     )
 

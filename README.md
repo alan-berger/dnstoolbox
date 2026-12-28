@@ -125,6 +125,21 @@ python3 check_dns.py example.com --dkim-selectors protonmail3
 | `--cert-critical-days N` | FAIL at N days or fewer remaining; must be lower than the warning threshold. Default: `10`. |
 | `--list-providers`    | Print the mail providers recognised by the DANE check and exit.         |
 
+## SPF checking
+
+The SPF check follows `include:` and `redirect=` targets and grades what happens to a sender the record does **not** list:
+
+| Finding | Status |
+|---------|--------|
+| `-all` or `~all` | PASS |
+| `?all`, or no `all` and no `redirect=` (neutral by default) | WARNING |
+| More than 10 DNS lookups across the whole include tree | WARNING |
+| An `include:`/`redirect=` target with no SPF record, several, or a loop | WARNING |
+| `+all` or bare `all`, directly or through an include or redirect | FAIL |
+| More than one SPF record | FAIL |
+
+Targets containing macros (`%{i}` and so on) depend on the message being checked, so they are noted and not followed. The separate RFC 7208 limit on void lookups is not checked.
+
 ## DANE checking
 
 DANE is the most involved check in the tool, because a correct answer depends on facts the DNS alone does not make obvious.
