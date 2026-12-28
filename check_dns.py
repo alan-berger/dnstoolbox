@@ -1364,6 +1364,25 @@ def check_dmarc(domain):
                     [],
                 )
 
+        # Subdomains use sp=, and names that do not exist use np= (falling back
+        # to sp=), so either one set to none leaves those names spoofable.
+        exposed = [f"{tag}=none" for tag in ('sp', 'np') if tags.get(tag) == 'none']
+        if exposed:
+            return (
+                records,
+                "warn",
+                f"DMARC is enforced for this domain (p={policy}), but "
+                f"{' and '.join(exposed)} leaves "
+                f"{'subdomains' if 'sp=none' in exposed else 'non-existent subdomains'} "
+                "unprotected, so names such as billing.yourdomain.com can be spoofed.",
+                [
+                    f"Remove {' and '.join(exposed)} so subdomains inherit p={policy}.",
+                    "If one subdomain needs a weaker policy, publish a DMARC record "
+                    "for that name instead: it overrides sp=.",
+                    "Verify with: dig TXT _dmarc.yourdomain.com",
+                ],
+            )
+
         action = "rejected outright" if policy == "reject" else "sent to quarantine"
         if aspf == "s" and adkim == "s":
             return (

@@ -35,7 +35,7 @@ def run(fake_dns, *records):
 def test_policy_read_regardless_of_tag_order(fake_dns, record):
     records, status, summary, _ = run(fake_dns, record)
     assert records[-1] == 'Policy=REJECT, ASPF=R, ADKIM=R, SP=NONE'
-    assert status == 'warn'                     # enforced, relaxed alignment
+    assert status == 'warn'                     # enforced, but sp=none
     assert 'p=reject' in summary
 
 
@@ -97,6 +97,14 @@ def test_partly_applied_policy_warns(fake_dns, policy, tag, weaker):
 @pytest.mark.parametrize('tag', ['t=n', 'pct=100', 't=maybe', 'pct=abc', 'pct=', 'pct=-1'])
 def test_default_or_invalid_values_do_not_warn(fake_dns, tag):
     assert run(fake_dns, f'v=DMARC1; p=reject; {tag}; {STRICT}')[1] == 'ok'
+
+
+@pytest.mark.parametrize('extra, status', [
+    ('sp=none', 'warn'), ('np=none', 'warn'), ('sp=reject; np=none', 'warn'),
+    ('sp=quarantine', 'ok'), ('sp=reject; np=reject', 'ok'),
+])
+def test_unprotected_subdomains_warn(fake_dns, extra, status):
+    assert run(fake_dns, f'v=DMARC1; p=reject; {extra}; {STRICT}')[1] == status
 
 
 def test_testing_flag_does_not_soften_p_none(fake_dns):
