@@ -2,7 +2,8 @@
 """
 check_dns.py — Audit email-related DNS records and security policies.
 
-Checks: MX, SPF, DKIM, DMARC, MTA-STS, DNSSEC, DANE, CAA, BIMI.
+Checks: MX, SPF, DKIM, DMARC, MTA-STS, TLS-RPT, DNSSEC, DANE, CAA, TLS
+certificate expiry, BIMI.
 Produces colour-coded terminal output or a self-contained HTML report.
 Optional state tracking with ntfy notifications on degradation/recovery,
 JSONL audit logging, and healthchecks.io dead man's switch pings.
@@ -243,8 +244,8 @@ def _validate_fetch_url(url: str) -> tuple:
 # notifications. BIMI is intentionally excluded as it does not affect
 # email deliverability.
 # ---------------------------------------------------------------------------
-DELIVERY_CRITICAL_KEYS = {'mx', 'spf', 'dkim', 'dmarc', 'mta_sts', 'dnssec', 'dane', 'caa',
-                          'cert_expiry'}
+DELIVERY_CRITICAL_KEYS = {'mx', 'spf', 'dkim', 'dmarc', 'mta_sts', 'tls_rpt', 'dnssec', 'dane',
+                          'caa', 'cert_expiry'}
 
 # ntfy priority integers (1=min … 5=max) and emoji tags per status
 _NTFY_PRIORITY = {'warn': '3', 'missing': '4', 'ok': '2', 'unknown': '2'}
@@ -1865,6 +1866,126 @@ def check_mta_sts(domain):
         "ok",
         "MTA-STS policy is active in enforce mode with correct MX alignment. "
         "Sending mail servers must use valid TLS when delivering to this domain.",
+        [],
+    )
+
+
+# ---------------------------------------------------------------------------
+# SMTP TLS Reporting (RFC 8460)
+# ---------------------------------------------------------------------------
+
+def _inbound_tls_policies(domain):
+    """
+    Name the policies that make senders refuse to deliver over bad TLS:
+    'MTA-STS' and/or 'DANE'.
+
+    Used only to word the advice, so a failed lookup counts as absent.
+    """
+    active = []
+    try:
+        if any(r.lower().startswith('v=stsv1')
+               for r in get_dns_records(f"_mta-sts.{domain}", 'TXT')):
+            active.append('MTA-STS')
+    except DnsVerificationError:
+        pass
+    try:
+        if any(get_dns_records(f"_25._tcp.{host}", 'TLSA')
+               for _, host in _sorted_mx_hosts(domain)[:5]):
+            active.append('DANE')
+    except DnsVerificationError:
+        pass
+    return active
+
+
+def check_tls_rpt(domain):
+    """
+    Check the TLS-RPT record, which asks senders to report failed TLS.
+
+    RFC 8460 has no equivalent of DMARC's external destination check: a
+    destination in another domain is valid as it stands.
+    """
+    name        = f"_smtp._tls.{domain}"
+    txt_records = get_dns_records(name, 'TXT')
+
+    if not txt_records:
+        if _has_null_mx(domain):
+            return (
+                ["Null MX published; TLS-RPT does not apply"],
+                "ok",
+                "The domain publishes a null MX (RFC 7505) and accepts no inbound "
+                "mail, so there are no TLS failures to report.",
+                [],
+            )
+        active = _inbound_tls_policies(domain)
+        if active:
+            why = (f"{' and '.join(active)} can make senders refuse to deliver mail, "
+                   "but without TLS-RPT you will not be told when that happens.")
+        else:
+            why = "Senders cannot tell you when TLS to your mail servers fails."
+        return (
+            [f"No TLS-RPT record found at {name}"],
+            "warn",
+            f"TLS-RPT is not configured. {why}",
+            [
+                "Publish a TXT record at _smtp._tls.yourdomain.com: "
+                "v=TLSRPTv1; rua=mailto:tlsrpt@yourdomain.com",
+                "Reports arrive daily as JSON from senders that support it, "
+                "including Google and Microsoft.",
+                "Verify with: dig TXT _smtp._tls.yourdomain.com",
+            ],
+        )
+
+    # RFC 8460 §3: the version is case-sensitive and must come first. Other
+    # records are discarded, and exactly one must remain.
+    valid = [r for r in txt_records if re.match(r'v=TLSRPTv1[ \t]*;', r)]
+    if len(valid) != 1:
+        problem = (
+            f"{len(valid)} TLS-RPT records are published at {name}" if valid else
+            f"The TXT record at {name} does not begin with 'v=TLSRPTv1;'")
+        return (
+            txt_records,
+            "missing",
+            f"{problem}. Senders need exactly one valid record, so they act as if "
+            "TLS-RPT is not configured (RFC 8460 §3).",
+            [
+                "Publish exactly one record, with this capitalisation: "
+                "v=TLSRPTv1; rua=mailto:tlsrpt@yourdomain.com",
+                "Verify with: dig TXT _smtp._tls.yourdomain.com",
+            ],
+        )
+
+    # Field names are case-sensitive too.
+    uris   = _parse_report_uris(_parse_tag_list(valid[0]).get('rua', ''), ('mailto', 'https'))
+    errors = [f"rua: {uri} {error}" for uri, _, error in uris if error]
+    usable = len(uris) - len(errors)
+    records = valid + errors
+
+    if not usable:
+        return (
+            records,
+            "missing",
+            "The TLS-RPT record has no usable rua= destination, so no reports can "
+            "be sent.",
+            [
+                "Add a mailto: or https: destination, e.g.: "
+                "v=TLSRPTv1; rua=mailto:tlsrpt@yourdomain.com",
+                "Separate several destinations with commas.",
+            ],
+        )
+    if errors:
+        return (
+            records,
+            "warn",
+            f"TLS-RPT is configured, but {len(errors)} of its {len(uris)} "
+            "destinations cannot be used.",
+            ["Correct or remove each destination listed above. Only mailto: and "
+             "https: URIs are allowed."],
+        )
+    return (
+        records,
+        "ok",
+        f"TLS-RPT is configured with {usable} report destination(s). Senders that "
+        "support it will report TLS failures.",
         [],
     )
 
@@ -4635,7 +4756,7 @@ def main():
     parser = argparse.ArgumentParser(
         description=(
             "Audit email-related DNS records and security policies for a domain. "
-            "Checks MX, SPF, DKIM, DMARC, MTA-STS, DNSSEC, DANE, CAA, TLS certificate "
+            "Checks MX, SPF, DKIM, DMARC, MTA-STS, TLS-RPT, DNSSEC, DANE, CAA, TLS certificate "
             "expiry, and BIMI."
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -4701,7 +4822,7 @@ def main():
         "--ntfy-url", default=None, metavar="URL",
         help=(
             "ntfy topic URL to receive push notifications when a "
-            "delivery-critical check (MX, SPF, DKIM, DMARC, MTA-STS, DNSSEC, DANE, CAA) "
+            "delivery-critical check (every check except BIMI) "
             "degrades from green to amber/red (confirmed over 2 consecutive runs), or "
             "recovers back to green. "
             "Example: https://ntfy.sh/your-topic"
@@ -4838,6 +4959,7 @@ def main():
         (dkim_label,       "dkim",    lambda d: check_dkim(d, selectors=dkim_selectors)),
         ("DMARC Record",   "dmarc",   lambda d: check_dmarc(d)),
         ("MTA-STS Record", "mta_sts", lambda d: check_mta_sts(d)),
+        ("TLS-RPT Record", "tls_rpt", lambda d: check_tls_rpt(d)),
         ("DNSSEC",         "dnssec",  lambda d: check_dnssec(d)),
         ("DANE Record",    "dane",    lambda d: check_dane(
             d,

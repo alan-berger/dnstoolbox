@@ -3,17 +3,17 @@
 [![Python](https://img.shields.io/badge/python-3.9+-blue.svg)](https://www.python.org/downloads/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-yellow.svg)](LICENSE)
 [![Maintained](https://img.shields.io/badge/maintained-yes-green.svg)](https://github.com/alan-berger/dnstoolbox/commits/main)
-![Checks](https://img.shields.io/badge/checks-MX%20%7C%20SPF%20%7C%20DKIM%20%7C%20DMARC%20%7C%20MTA--STS%20%7C%20DNSSEC%20%7C%20DANE%20%7C%20CAA%20%7C%20CERTS%20%7C%20BIMI-blue)
+![Checks](https://img.shields.io/badge/checks-MX%20%7C%20SPF%20%7C%20DKIM%20%7C%20DMARC%20%7C%20MTA--STS%20%7C%20TLS--RPT%20%7C%20DNSSEC%20%7C%20DANE%20%7C%20CAA%20%7C%20CERTS%20%7C%20BIMI-blue)
 
 `check_dns.py` is a single-file Python tool that audits a domain's email-related DNS records and security policies, then reports each finding as **pass / warning / fail** (or **unverified** when a DNS lookup fails) with a one-sentence summary and actionable fix steps. It is designed to be run from the command line, on a cron schedule, or piped into a static HTML report.
 
-It checks: **MX**, **SPF**, **DKIM**, **DMARC**, **MTA-STS**, **DNSSEC**, **DANE**, **CAA**, **Certificate expiry**, and **BIMI**.
+It checks: **MX**, **SPF**, **DKIM**, **DMARC**, **MTA-STS**, **TLS-RPT**, **DNSSEC**, **DANE**, **CAA**, **Certificate expiry**, and **BIMI**.
 
 ---
 
 ## Features
 
-- Ten independent checks covering inbound MX, outbound authentication (SPF/DKIM/DMARC), transport security (MTA-STS, DNSSEC, DANE), certificate-issuance restrictions (CAA), TLS certificate expiry, and brand indicators (BIMI).
+- Eleven independent checks covering inbound MX, outbound authentication (SPF/DKIM/DMARC), transport security (MTA-STS, TLS-RPT, DNSSEC, DANE), certificate-issuance restrictions (CAA), TLS certificate expiry, and brand indicators (BIMI).
 - Pass / warning / fail output, plus **unverified** for checks that could not be completed because a lookup returned SERVFAIL or timed out, with a colour-coded terminal view and a self-contained HTML report (no external CSS, no JavaScript, no PHP — open it directly in a browser).
 - Every non-pass result includes concrete remediation steps citing the relevant RFC and example DNS records.
 - **TLS certificate expiry monitoring** for the domain's MX hosts and MTA-STS policy host, discovered automatically, plus any other endpoints you list (submission, IMAP, web, custom ports). See [Certificate expiry checking](#certificate-expiry-checking).
@@ -32,6 +32,7 @@ It checks: **MX**, **SPF**, **DKIM**, **DMARC**, **MTA-STS**, **DNSSEC**, **DANE
 | DKIM     | RFC 6376                          |
 | DMARC    | RFC 7489, RFC 9989, RFC 9990, RFC 9991 |
 | MTA-STS  | RFC 8461                          |
+| TLS-RPT  | RFC 8460                          |
 | DNSSEC   | RFC 4033, 4034, 4035              |
 | DANE     | RFC 6698, RFC 7671, RFC 7672 (SMTP DANE) |
 | CAA      | RFC 6844, RFC 8659                |
