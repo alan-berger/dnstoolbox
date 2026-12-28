@@ -2,8 +2,8 @@
 """
 check_dns.py — Audit email-related DNS records and security policies.
 
-Checks: MX, SPF, DKIM, DMARC, MTA-STS, TLS-RPT, DNSSEC, DANE, CAA, TLS
-certificate expiry, BIMI.
+Checks: MX, SPF, DKIM, DMARC, MTA-STS, TLS-RPT, DNSSEC, DANE, reverse
+DNS, CAA, TLS certificate expiry, BIMI.
 Produces colour-coded terminal output or a self-contained HTML report.
 Optional state tracking with ntfy notifications on degradation/recovery,
 JSONL audit logging, and healthchecks.io dead man's switch pings.
@@ -38,6 +38,7 @@ import dns.rdata
 import dns.rdataclass
 import dns.rdatatype
 import dns.resolver
+import dns.reversename
 import requests
 
 # ---------------------------------------------------------------------------
@@ -248,7 +249,7 @@ def _validate_fetch_url(url: str) -> tuple:
 # email deliverability.
 # ---------------------------------------------------------------------------
 DELIVERY_CRITICAL_KEYS = {'mx', 'spf', 'dkim', 'dmarc', 'mta_sts', 'tls_rpt', 'dnssec', 'dane',
-                          'caa', 'cert_expiry'}
+                          'fcrdns', 'caa', 'cert_expiry'}
 
 # ntfy priority integers (1=min … 5=max) and emoji tags per status
 _NTFY_PRIORITY = {'warn': '3', 'missing': '4', 'ok': '2', 'unknown': '2'}
@@ -3471,6 +3472,173 @@ def format_provider_table():
 
 
 # ---------------------------------------------------------------------------
+# Forward-confirmed reverse DNS
+#
+# Receivers look at the address mail comes FROM. MX hosts are where mail goes
+# TO, and the two are the same only on a single-server setup. So the check
+# starts from the addresses SPF authorises individually, and treats MX hosts
+# as senders only when SPF says so.
+# ---------------------------------------------------------------------------
+
+_MAX_PTR_ADDRESSES = 20
+
+
+def _addresses_of(host):
+    """
+    Return a host's IPv4 and IPv6 addresses. A name that is not valid in DNS
+    has none. May raise DnsVerificationError.
+    """
+    try:
+        return [ipaddress.ip_address(a)
+                for a in get_dns_records(host, 'A') + get_dns_records(host, 'AAAA')]
+    except (dns.exception.DNSException, UnicodeError):
+        return []
+
+
+def _mail_addresses(domain, assume_self_hosted):
+    """
+    Collect the mail server addresses whose reverse DNS the operator controls.
+
+    Returns (addresses, notes, failed): a dict of address -> (sends, origin),
+    lines for the report, and whether a lookup failed. Ranges in SPF are
+    skipped, because nothing says which of their addresses are in use, and so
+    is a bare 'a', which usually names the web server.
+    """
+    addresses, notes, failed = {}, [], False
+
+    def add(found, sends, origin):
+        for address in found:
+            if address not in addresses or (sends and not addresses[address][0]):
+                addresses[address] = (sends, origin)
+
+    def add_host(host, sends, origin):
+        nonlocal failed
+        try:
+            add(_addresses_of(host), sends, origin)
+        except DnsVerificationError as exc:
+            notes.append(f"? {host}: address lookup could not be verified: {exc.reason}")
+            failed = True
+
+    mx_sends = False
+    spf_records = _get_spf_records(domain)
+    for term in (spf_records[0].split()[1:] if len(spf_records) == 1 else []):
+        low = term.lower().removeprefix('+')
+        if low == 'mx':
+            mx_sends = True
+        elif low.startswith(('ip4:', 'ip6:')):
+            try:
+                network = ipaddress.ip_network(low[4:], strict=False)
+            except ValueError:
+                continue                    # reported by the SPF check
+            if network.num_addresses == 1:
+                add([network.network_address], True, 'SPF')
+        elif low.startswith('a:') and '/' not in low and '%' not in low:
+            add_host(low[2:].rstrip('.'), True, f"SPF {low}")
+
+    for _, host in _sorted_mx_hosts(domain):
+        if assume_self_hosted or _mx_is_self_hosted(domain, host):
+            add_host(host, mx_sends, f"MX {host}")
+    return addresses, notes, failed
+
+
+def _ptr_looks_generic(name, address):
+    """
+    True if a PTR name merely spells out the address, as ISP and cloud
+    defaults do (static.4.3.2.1.clients.example.net, ec2-1-2-3-4...).
+
+    Only the address pattern is tested. A list of provider domains would go
+    out of date and would flag deliberately chosen names under them.
+    """
+    if address.version == 4:
+        octets  = str(address).split('.')
+        numbers = [n.lstrip('0') or '0' for n in re.findall(r'[0-9]+', name)]
+        windows = [numbers[i:i + 4] for i in range(len(numbers) - 3)]
+        return octets in windows or octets[::-1] in windows
+    digits = address.exploded.replace(':', '')
+    packed = re.sub(r'[^0-9a-f]', '', name.lower())
+    return digits in packed or digits[::-1] in packed
+
+
+def _check_ptr(address, sends, origin):
+    """
+    Check one address. Returns (status, line). May raise DnsVerificationError.
+    """
+    where  = f"{address} [{origin}]"
+    broken = ('missing', '✗') if sends else ('warn', '⚠')
+
+    names = [r.rstrip('.').lower() for r in get_dns_records(
+        dns.reversename.from_address(str(address)).to_text(omit_final_dot=True), 'PTR')]
+    if not names:
+        return broken[0], f"{broken[1]} {where} — no PTR record"
+
+    confirmed = [name for name in names[:5] if address in _addresses_of(name)]
+    if not confirmed:
+        return broken[0], (
+            f"{broken[1]} {where} — PTR {names[0]} does not resolve back to this address")
+    if all(_ptr_looks_generic(name, address) for name in confirmed):
+        return 'warn', f"⚠ {where} — PTR {confirmed[0]} looks like a provider default"
+    return 'ok', f"✓ {where} — PTR {confirmed[0]}, confirmed"
+
+
+def check_fcrdns(domain, assume_self_hosted=False):
+    """
+    Check that mail server addresses have forward-confirmed reverse DNS: the
+    address has a PTR record, and that name resolves back to the address.
+    """
+    addresses, records, failed = _mail_addresses(domain, assume_self_hosted)
+    statuses = ['unknown'] if failed else []
+
+    for address, (sends, origin) in list(addresses.items())[:_MAX_PTR_ADDRESSES]:
+        if not address.is_global:
+            records.append(f"⚠ {address} [{origin}] — not a public address")
+            statuses.append('warn')
+            continue
+        try:
+            status, line = _check_ptr(address, sends, origin)
+        except DnsVerificationError as exc:
+            status, line = 'unknown', (
+                f"? {address} [{origin}] — could not be verified: {exc.reason}")
+        statuses.append(status)
+        records.append(line)
+    if len(addresses) > _MAX_PTR_ADDRESSES:
+        records.append(f"{len(addresses) - _MAX_PTR_ADDRESSES} further address(es) not checked")
+
+    if not statuses:
+        return (
+            ["No mail server addresses to check"],
+            "ok",
+            "No reverse DNS to check: SPF lists no single addresses, and no MX host "
+            "is inside this domain. Hosted providers manage their own reverse DNS.",
+            [],
+        )
+
+    status = max(statuses, key=lambda s: _STATUS_SEVERITY[s])
+    if status == 'ok':
+        return records, status, (
+            "Every mail server address has reverse DNS that resolves back to it."), []
+    if status == 'unknown':
+        return records, status, (
+            "No reverse DNS problems found, but some lookups failed, so the check is "
+            "incomplete."), []
+    if status == 'warn':
+        summary = ("Reverse DNS needs attention for at least one mail server address. "
+                   "Some receivers treat this as a sign of spam.")
+    else:
+        summary = ("At least one address that SPF authorises to send mail has no valid "
+                   "reverse DNS. Large receivers, including Gmail, may reject or "
+                   "throttle mail from it.")
+    return records, status, summary, [
+        "Set the PTR record where the address is managed, usually your hosting "
+        "provider's control panel, not in your own DNS zone.",
+        "Use the name the server gives in its EHLO greeting, and publish A and AAAA "
+        "records that point that name back to the same addresses.",
+        "IPv6 is often forgotten: set a PTR for the exact address the server sends "
+        "from, or stop it sending over IPv6.",
+        "Verify with: dig -x <address>, then look up A or AAAA for the name returned.",
+    ]
+
+
+# ---------------------------------------------------------------------------
 # CAA (RFC 6844 — Certification Authority Authorization)
 # ---------------------------------------------------------------------------
 
@@ -4991,8 +5159,8 @@ def main():
     parser = argparse.ArgumentParser(
         description=(
             "Audit email-related DNS records and security policies for a domain. "
-            "Checks MX, SPF, DKIM, DMARC, MTA-STS, TLS-RPT, DNSSEC, DANE, CAA, TLS certificate "
-            "expiry, and BIMI."
+            "Checks MX, SPF, DKIM, DMARC, MTA-STS, TLS-RPT, DNSSEC, DANE, reverse DNS, "
+            "CAA, TLS certificate expiry, and BIMI."
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
@@ -5202,6 +5370,8 @@ def main():
             assume_self_hosted=args.dane_self_hosted,
             mx_limit=max(0, args.dane_mx_limit),
         )),
+        ("Reverse DNS",    "fcrdns",  lambda d: check_fcrdns(
+            d, assume_self_hosted=args.dane_self_hosted)),
         ("CAA Record",     "caa",     lambda d: check_caa(d, permitted_cas=args.permitted_cas)),
         ("TLS Certificates", "cert_expiry", lambda d: check_cert_expiry(
             d,

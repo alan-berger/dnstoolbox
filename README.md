@@ -3,17 +3,17 @@
 [![Python](https://img.shields.io/badge/python-3.9+-blue.svg)](https://www.python.org/downloads/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-yellow.svg)](LICENSE)
 [![Maintained](https://img.shields.io/badge/maintained-yes-green.svg)](https://github.com/alan-berger/dnstoolbox/commits/main)
-![Checks](https://img.shields.io/badge/checks-MX%20%7C%20SPF%20%7C%20DKIM%20%7C%20DMARC%20%7C%20MTA--STS%20%7C%20TLS--RPT%20%7C%20DNSSEC%20%7C%20DANE%20%7C%20CAA%20%7C%20CERTS%20%7C%20BIMI-blue)
+![Checks](https://img.shields.io/badge/checks-MX%20%7C%20SPF%20%7C%20DKIM%20%7C%20DMARC%20%7C%20MTA--STS%20%7C%20TLS--RPT%20%7C%20DNSSEC%20%7C%20DANE%20%7C%20FCrDNS%20%7C%20CAA%20%7C%20CERTS%20%7C%20BIMI-blue)
 
 `check_dns.py` is a single-file Python tool that audits a domain's email-related DNS records and security policies, then reports each finding as **pass / warning / fail** (or **unverified** when a DNS lookup fails) with a one-sentence summary and actionable fix steps. It is designed to be run from the command line, on a cron schedule, or piped into a static HTML report.
 
-It checks: **MX**, **SPF**, **DKIM**, **DMARC**, **MTA-STS**, **TLS-RPT**, **DNSSEC**, **DANE**, **CAA**, **Certificate expiry**, and **BIMI**.
+It checks: **MX**, **SPF**, **DKIM**, **DMARC**, **MTA-STS**, **TLS-RPT**, **DNSSEC**, **DANE**, **Reverse DNS**, **CAA**, **Certificate expiry**, and **BIMI**.
 
 ---
 
 ## Features
 
-- Eleven independent checks covering inbound MX, outbound authentication (SPF/DKIM/DMARC), transport security (MTA-STS, TLS-RPT, DNSSEC, DANE), certificate-issuance restrictions (CAA), TLS certificate expiry, and brand indicators (BIMI).
+- Twelve independent checks covering inbound MX, outbound authentication (SPF/DKIM/DMARC) and reverse DNS, transport security (MTA-STS, TLS-RPT, DNSSEC, DANE), certificate-issuance restrictions (CAA), TLS certificate expiry, and brand indicators (BIMI).
 - Pass / warning / fail output, plus **unverified** for checks that could not be completed because a lookup returned SERVFAIL or timed out, with a colour-coded terminal view and a self-contained HTML report (no external CSS, no JavaScript, no PHP — open it directly in a browser).
 - Every non-pass result includes concrete remediation steps citing the relevant RFC and example DNS records.
 - **TLS certificate expiry monitoring** for the domain's MX hosts and MTA-STS policy host, discovered automatically, plus any other endpoints you list (submission, IMAP, web, custom ports). See [Certificate expiry checking](#certificate-expiry-checking).
@@ -35,6 +35,7 @@ It checks: **MX**, **SPF**, **DKIM**, **DMARC**, **MTA-STS**, **TLS-RPT**, **DNS
 | TLS-RPT  | RFC 8460                          |
 | DNSSEC   | RFC 4033, 4034, 4035              |
 | DANE     | RFC 6698, RFC 7671, RFC 7672 (SMTP DANE) |
+| Reverse DNS | RFC 1912 §2.1                  |
 | CAA      | RFC 6844, RFC 8659                |
 | TLS certificate expiry | RFC 5280 (validity), RFC 8461 §4.3 (MTA-STS), RFC 3207 (SMTP STARTTLS) |
 | BIMI     | BIMI Working Group / SVG Tiny P/S |
@@ -118,7 +119,7 @@ python3 check_dns.py example.com --dkim-selectors protonmail3
 | `--unverified-alert-runs N` | Alert once when a check that used to work has been UNVERIFIED for N consecutive runs. `0` disables. Default: `4`. |
 | `--healthcheck-url`   | URL pinged unconditionally at the end of every run (dead man's switch). |
 | `--dane-strict`       | Grade a missing TLSA record as FAIL even where the provider offers no DANE and the domain owner has no available action. Default is WARNING. |
-| `--dane-self-hosted`  | Treat MX hosts outside the checked domain as zones you operate (e.g. `example.com` with MX `mail.example.net`). Forces TLSA publication guidance. |
+| `--dane-self-hosted`  | For the DANE and reverse DNS checks: treat MX hosts outside the checked domain as zones you operate (e.g. `example.com` with MX `mail.example.net`). Forces TLSA publication guidance. |
 | `--dane-mx-limit N`   | Maximum MX hosts to check for DANE, in preference order. `0` checks all. Default: `5`. |
 | `--cert-host H[:P][/PROTO]` | Also check the certificate expiry of this endpoint. Repeatable. See [Certificate expiry checking](#certificate-expiry-checking). |
 | `--cert-hosts-file`   | File of certificate endpoints, one `HOST[:PORT][/PROTO]` per line; `#` comments allowed. |
@@ -230,6 +231,18 @@ Each MX host with a TLSA record costs one SMTP connection on port 25. Lower `--d
 - **Chain retrieval is Python-version dependent.** `SSLSocket.get_unverified_chain()` is public from Python 3.13; earlier versions are handled through the equivalent private accessor. Where neither is available the DANE-TA records are reported as *not verified* — with the reason stated — and grade WARNING, never FAIL.
 - **Outbound port 25 must be open.** Many cloud providers and consumer ISPs block it. The tool distinguishes this failure from a genuine fault and says so.
 - Only SMTP on port 25 (`_25._tcp`) is checked. Submission ports are out of scope.
+
+## Reverse DNS checking
+
+Receivers check the address mail comes **from**, so the check starts with the addresses SPF authorises one by one (`ip4:` and `ip6:` single addresses, `a:host`, and MX hosts if the record contains `mx`). It adds MX hosts inside the domain, which on a single-server setup usually send mail as well.
+
+| Finding | Sending address | MX host SPF doesn't list as a sender |
+|---------|-----------------|------------------------------|
+| PTR name resolves back to the address | PASS | PASS |
+| PTR name just spells out the address, as provider defaults do | WARNING | WARNING |
+| No PTR, or the name doesn't resolve back | FAIL | WARNING |
+
+Address ranges, a bare `a`, and anything behind `include:` are not checked. If your MX host is in another domain you run, add `--dane-self-hosted`.
 
 ## Certificate expiry checking
 
