@@ -3,17 +3,17 @@
 [![Python](https://img.shields.io/badge/python-3.9+-blue.svg)](https://www.python.org/downloads/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-yellow.svg)](LICENSE)
 [![Maintained](https://img.shields.io/badge/maintained-yes-green.svg)](https://github.com/alan-berger/dnstoolbox/commits/main)
-![Checks](https://img.shields.io/badge/checks-MX%20%7C%20SPF%20%7C%20DKIM%20%7C%20DMARC%20%7C%20MTA--STS%20%7C%20DNSSEC%20%7C%20DANE%20%7C%20CAA%20%7C%20CERTS%20%7C%20BIMI-blue)
+![Checks](https://img.shields.io/badge/checks-MX%20%7C%20SPF%20%7C%20DKIM%20%7C%20DMARC%20%7C%20MTA--STS%20%7C%20TLS--RPT%20%7C%20DNSSEC%20%7C%20DANE%20%7C%20FCrDNS%20%7C%20CAA%20%7C%20CERTS%20%7C%20BIMI-blue)
 
 `check_dns.py` is a single-file Python tool that audits a domain's email-related DNS records and security policies, then reports each finding as **pass / warning / fail** (or **unverified** when a DNS lookup fails) with a one-sentence summary and actionable fix steps. It is designed to be run from the command line, on a cron schedule, or piped into a static HTML report.
 
-It checks: **MX**, **SPF**, **DKIM**, **DMARC**, **MTA-STS**, **DNSSEC**, **DANE**, **CAA**, **Certificate expiry**, and **BIMI**.
+It checks: **MX**, **SPF**, **DKIM**, **DMARC**, **MTA-STS**, **TLS-RPT**, **DNSSEC**, **DANE**, **Reverse DNS**, **CAA**, **Certificate expiry**, and **BIMI**.
 
 ---
 
 ## Features
 
-- Ten independent checks covering inbound MX, outbound authentication (SPF/DKIM/DMARC), transport security (MTA-STS, DNSSEC, DANE), certificate-issuance restrictions (CAA), TLS certificate expiry, and brand indicators (BIMI).
+- Twelve independent checks covering inbound MX, outbound authentication (SPF/DKIM/DMARC) and reverse DNS, transport security (MTA-STS, TLS-RPT, DNSSEC, DANE), certificate-issuance restrictions (CAA), TLS certificate expiry, and brand indicators (BIMI). An optional thirteenth checks SMTP TLS versions.
 - Pass / warning / fail output, plus **unverified** for checks that could not be completed because a lookup returned SERVFAIL or timed out, with a colour-coded terminal view and a self-contained HTML report (no external CSS, no JavaScript, no PHP — open it directly in a browser).
 - Every non-pass result includes concrete remediation steps citing the relevant RFC and example DNS records.
 - **TLS certificate expiry monitoring** for the domain's MX hosts and MTA-STS policy host, discovered automatically, plus any other endpoints you list (submission, IMAP, web, custom ports). See [Certificate expiry checking](#certificate-expiry-checking).
@@ -30,12 +30,15 @@ It checks: **MX**, **SPF**, **DKIM**, **DMARC**, **MTA-STS**, **DNSSEC**, **DANE
 | MX       | RFC 5321, RFC 7505 (null MX)      |
 | SPF      | RFC 7208                          |
 | DKIM     | RFC 6376                          |
-| DMARC    | RFC 7489                          |
+| DMARC    | RFC 7489, RFC 9989, RFC 9990, RFC 9991 |
 | MTA-STS  | RFC 8461                          |
+| TLS-RPT  | RFC 8460                          |
 | DNSSEC   | RFC 4033, 4034, 4035              |
 | DANE     | RFC 6698, RFC 7671, RFC 7672 (SMTP DANE) |
+| Reverse DNS | RFC 1912 §2.1                  |
 | CAA      | RFC 6844, RFC 8659                |
 | TLS certificate expiry | RFC 5280 (validity), RFC 8461 §4.3 (MTA-STS), RFC 3207 (SMTP STARTTLS) |
+| SMTP TLS versions (`--tls-probe`) | RFC 8996, RFC 3207 |
 | BIMI     | BIMI Working Group / SVG Tiny P/S |
 
 ## Quick start
@@ -55,9 +58,9 @@ The first run will create a `check_dns_state.json` file next to the script for t
 check_dns.py [-h] [--html] [--dkim-selectors LIST] [--permitted-cas LIST]
              [--state-file PATH] [--audit-log PATH]
              [--ntfy-url URL] [--ntfy-token TOKEN]
-             [--healthcheck-url URL]
+             [--unverified-alert-runs N] [--healthcheck-url URL]
              [--dane-strict] [--dane-self-hosted] [--dane-mx-limit N]
-             [--list-providers]
+             [--tls-probe] [--list-providers]
              [domain]
 ```
 
@@ -114,16 +117,74 @@ python3 check_dns.py example.com --dkim-selectors protonmail3
 | `--audit-log`         | Path to an append-only JSON Lines log (one entry per run).              |
 | `--ntfy-url`          | ntfy topic URL for degradation / recovery alerts.                       |
 | `--ntfy-token`        | Bearer token for self-hosted ntfy with access control.                  |
+| `--unverified-alert-runs N` | Alert once when a check that used to work has been UNVERIFIED for N consecutive runs. `0` disables. Default: `4`. |
 | `--healthcheck-url`   | URL pinged unconditionally at the end of every run (dead man's switch). |
 | `--dane-strict`       | Grade a missing TLSA record as FAIL even where the provider offers no DANE and the domain owner has no available action. Default is WARNING. |
-| `--dane-self-hosted`  | Treat MX hosts outside the checked domain as zones you operate (e.g. `example.com` with MX `mail.example.net`). Forces TLSA publication guidance. |
+| `--dane-self-hosted`  | For the DANE and reverse DNS checks: treat MX hosts outside the checked domain as zones you operate (e.g. `example.com` with MX `mail.example.net`). Forces TLSA publication guidance. |
 | `--dane-mx-limit N`   | Maximum MX hosts to check for DANE, in preference order. `0` checks all. Default: `5`. |
 | `--cert-host H[:P][/PROTO]` | Also check the certificate expiry of this endpoint. Repeatable. See [Certificate expiry checking](#certificate-expiry-checking). |
 | `--cert-hosts-file`   | File of certificate endpoints, one `HOST[:PORT][/PROTO]` per line; `#` comments allowed. |
 | `--no-cert-discovery` | Check only configured endpoints, not the MX hosts and MTA-STS policy host found in DNS. |
 | `--cert-warn-days N`  | WARNING at N days or fewer remaining. Default: `21`.                   |
 | `--cert-critical-days N` | FAIL at N days or fewer remaining; must be lower than the warning threshold. Default: `10`. |
+| `--tls-probe`         | Also check whether your own MX hosts accept TLS 1.0 or 1.1. Off by default. See [TLS version checking](#tls-version-checking). |
 | `--list-providers`    | Print the mail providers recognised by the DANE check and exit.         |
+
+## SPF checking
+
+The SPF check follows `include:` and `redirect=` targets and grades what happens to a sender the record does **not** list:
+
+| Finding | Status |
+|---------|--------|
+| `-all` or `~all` | PASS |
+| `?all`, or no `all` and no `redirect=` (neutral by default) | WARNING |
+| More than 10 DNS lookups across the whole include tree | WARNING |
+| An `include:`/`redirect=` target with no SPF record, several, or a loop | WARNING |
+| `+all` or bare `all`, directly or through an include or redirect | FAIL |
+| More than one SPF record | FAIL |
+
+Targets containing macros (`%{i}` and so on) depend on the message being checked, so they are noted and not followed. The separate RFC 7208 limit on void lookups is not checked.
+
+## DMARC report destinations
+
+If `rua=` or `ruf=` sends reports to another organisation, that organisation must publish `<your domain>._report._dmarc.<their domain>` or receivers ignore the address (RFC 9990 §4, RFC 9991 §5). The check looks for that record and gives a WARNING if it's missing, or if a destination isn't a valid `mailto:` URI. Addresses in your own domain need no authorisation. For related domains, the organisation is worked out with the RFC 9989 tree walk.
+
+## Domains that handle no email
+
+A domain that publishes a null MX (`MX 0 .`, RFC 7505) is held to the settings that suit a parked domain:
+
+| Record | Expected | Otherwise |
+|--------|----------|-----------|
+| MX     | Only the null MX | WARNING if other MX records are published with it |
+| SPF    | `v=spf1 -all` | WARNING for `~all` or `?all`; FAIL for `+all` or no record |
+| DMARC  | `v=DMARC1; p=reject;` | WARNING for `p=quarantine`; FAIL for `p=none` or no record |
+
+Relaxed DMARC alignment is not reported for these domains, because they send nothing that needs aligning.
+
+## DNSSEC checking
+
+A signed zone only protects anything when its parent publishes a DS record for one of its keys, so the check compares the two:
+
+| Finding | Status |
+|---------|--------|
+| DS at the parent matches a published DNSKEY | PASS |
+| Neither DNSKEY nor DS | FAIL (not signed) |
+| DNSKEY but no DS | FAIL (resolvers treat the domain as unsigned) |
+| DS but no DNSKEY, or no DS matches a key | FAIL (validating resolvers can't resolve the domain) |
+
+The chain above the parent zone is not checked.
+
+If the chain is intact, the check then reads the signatures (RRSIG) on the zone's DNSKEY, SOA, MX and TLSA records from **each authoritative server** and grades how much of their lifetime is left. Signers use lifetimes from about a day to a month, so the thresholds are a share of the lifetime, not a number of hours:
+
+| Finding | Status |
+|---------|--------|
+| 15% or more of the lifetime left on every server | PASS |
+| Less than 15% left | WARNING |
+| Less than 5% left, expired, or a record is unsigned | FAIL |
+| A lookup fails, but works with DNSSEC validation turned off | FAIL |
+| No signatures could be read | UNVERIFIED |
+
+This needs outbound port 53 to the zone's name servers. If that's blocked, the check asks the configured resolver instead and says so. MX hosts in other zones are not covered.
 
 ## DANE checking
 
@@ -173,6 +234,18 @@ Each MX host with a TLSA record costs one SMTP connection on port 25. Lower `--d
 - **Outbound port 25 must be open.** Many cloud providers and consumer ISPs block it. The tool distinguishes this failure from a genuine fault and says so.
 - Only SMTP on port 25 (`_25._tcp`) is checked. Submission ports are out of scope.
 
+## Reverse DNS checking
+
+Receivers check the address mail comes **from**, so the check starts with the addresses SPF authorises one by one (`ip4:` and `ip6:` single addresses, `a:host`, and MX hosts if the record contains `mx`). It adds MX hosts inside the domain, which on a single-server setup usually send mail as well.
+
+| Finding | Sending address | MX host SPF doesn't list as a sender |
+|---------|-----------------|------------------------------|
+| PTR name resolves back to the address | PASS | PASS |
+| PTR name just spells out the address, as provider defaults do | WARNING | WARNING |
+| No PTR, or the name doesn't resolve back | FAIL | WARNING |
+
+Address ranges, a bare `a`, and anything behind `include:` are not checked. If your MX host is in another domain you run, add `--dane-self-hosted`.
+
 ## Certificate expiry checking
 
 The certificate actually served by each endpoint is read over the network and graded on the days left before it expires. Reading the live certificate, not the file on disk, also catches a renewal that succeeded but was never loaded because the service wasn't reloaded.
@@ -215,12 +288,25 @@ www.example.com
 | `--cert-critical-days` (10) or fewer, or expired | FAIL |
 | Endpoint not reachable from this host | UNVERIFIED |
 
-The row's overall result is the worst result among its endpoints. An endpoint that can't be reached (timeout, connection refused, DNS failure) is graded **unverified**, not FAIL: on cloud hosts, outbound port 25 is often blocked, and that says nothing about the server. An endpoint that answers but serves no certificate, for example a server that doesn't offer STARTTLS, is a WARNING. Unverified results are ignored by alert state tracking, the same as for DNS lookup failures.
+The row's overall result is the worst result among its endpoints. An endpoint that can't be reached (timeout, connection refused, DNS failure) is graded **unverified**, not FAIL: on cloud hosts, outbound port 25 is often blocked, and that says nothing about the server. An endpoint that answers but serves no certificate, for example a server that doesn't offer STARTTLS, is a WARNING. Unverified results are handled by alert state tracking the same way as DNS lookup failures.
 
 The certificate isn't validated for trust (chain, hostname): a self-signed MX certificate pinned with DANE-EE is a legitimate setup, and its expiry still matters. Expiry has different consequences depending on where it happens:
 
 - **MX hosts:** senders enforcing MTA-STS reject an expired certificate (RFC 8461 §4.3), so mail stops arriving from them. DANE-EE senders ignore expiry by design (RFC 7672 §3.1.1).
 - **`mta-sts.` policy host:** new senders can't fetch the policy. Senders that already cached it keep using it until `max_age` runs out.
+
+## TLS version checking
+
+`--tls-probe` adds a check of the TLS versions your own MX hosts accept on port 25. It connects twice, because a normal connection only shows the best version both sides support: once offering TLS 1.2 and later, and once offering only 1.0 and 1.1.
+
+| Finding | Status |
+|---------|--------|
+| TLS 1.2 or later works; 1.0 and 1.1 are refused | PASS |
+| TLS 1.0 or 1.1 is also accepted | WARNING |
+| No STARTTLS, or TLS 1.2 or later doesn't work | FAIL |
+| Host unreachable, or the local OpenSSL can't offer the old versions | UNVERIFIED |
+
+It's off by default because a server that refuses old versions logs a failed handshake on every run. **Allowlist the monitoring host in fail2ban or similar before scheduling it.**
 
 ## Output
 
@@ -240,7 +326,8 @@ State is persisted in a JSON file keyed by domain. On each run, every delivery-c
 - **Escalation** (amber → red within an episode that was already alerted): **one** further alert fires, marked `[ESCALATED]`. A certificate alerted at WARNING (21 days left) therefore alerts again when it reaches FAIL (10 days), instead of staying silent through the expiry. An episode escalates at most once, since red is the most severe status; going back to amber and red again doesn't repeat it.
 - **Recovery** (any non-green → green): alert fires on the first green result, but only if an alert was delivered for that episode. A non-green spell too short to alert on ends silently.
 - **Delivery failures**: an alert counts as sent only if the ntfy server accepts it (HTTP 2xx). If a degradation or escalation alert fails to send (network error, expired token, wrong topic URL), the episode is not marked as notified and the next run retries it. The terminal report lists each notification as sent, failed, or not sent (no `--ntfy-url`).
-- **Unverified** (a lookup returned SERVFAIL/REFUSED or timed out): the run continues and the check is shown as UNVERIFIED, but it is **ignored by state tracking**. It neither counts toward a degradation nor ends an episode, so a resolver hiccup never produces an alert. NXDOMAIN and NODATA remain authoritative "record absent" answers and are graded normally.
+- **Unverified** (a lookup returned SERVFAIL/REFUSED or timed out): the run continues and the check is shown as UNVERIFIED, but its stored status **does not change**. It neither counts toward a degradation nor ends an episode, so a resolver hiccup never produces a degradation alert. NXDOMAIN and NODATA remain authoritative "record absent" answers and are graded normally.
+- **Persistently unverified**: if checks that used to work stay UNVERIFIED for 4 consecutive runs (`--unverified-alert-runs`), one `[UNVERIFIED]` alert lists all of them, and one `[VERIFIED]` message follows when they can be checked again. This matters most for DNSSEC, because expired signatures make a validating resolver return SERVFAIL for everything. A check that has never been verified from this host doesn't alert.
 
 If no `--ntfy-url` is given, state is still tracked but no alerts are sent.
 
@@ -269,6 +356,8 @@ A typical cron entry (twice daily, with HTML report regeneration, alerts, audit 
 Two daily runs is the minimum cadence to make use of the two-strike alerting logic. The healthcheck ping notifies you if the cron itself silently breaks.
 
 ## Upgrading from an earlier version
+
+Several checks are stricter than before, so a domain that was green can turn amber or red and alert on the second run after upgrading. The likeliest causes are SPF lookups inside includes, `?all` or a missing `all`, a missing DS record, and DMARC report destinations that were never authorised. No state reset is needed: new checks record a baseline on their first run.
 
 The DANE check now grades some situations differently, so **delete `check_dns_state.json`** (or the entry for the affected domain) on first run after upgrading. Two cases change:
 

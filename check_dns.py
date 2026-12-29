@@ -2,7 +2,8 @@
 """
 check_dns.py — Audit email-related DNS records and security policies.
 
-Checks: MX, SPF, DKIM, DMARC, MTA-STS, DNSSEC, DANE, CAA, BIMI.
+Checks: MX, SPF, DKIM, DMARC, MTA-STS, TLS-RPT, DNSSEC, DANE, reverse
+DNS, CAA, TLS certificate expiry, BIMI.
 Produces colour-coded terminal output or a self-contained HTML report.
 Optional state tracking with ntfy notifications on degradation/recovery,
 JSONL audit logging, and healthchecks.io dead man's switch pings.
@@ -11,6 +12,7 @@ Project: https://github.com/alan-berger/dnstoolbox
 License: MIT
 """
 import argparse
+import hashlib
 import html as html_lib
 import ipaddress
 import json
@@ -19,17 +21,25 @@ import smtplib
 import socket
 import ssl
 import sys
+import time
+import warnings
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 import dns.dnssec
 import dns.exception
 import dns.flags
 import dns.message
+import dns.name
+import dns.query
+import dns.rcode
+import dns.rdata
+import dns.rdataclass
 import dns.rdatatype
 import dns.resolver
+import dns.reversename
 import requests
 
 # ---------------------------------------------------------------------------
@@ -47,8 +57,9 @@ RESET  = "\033[0m"
 #   warn     — checked; present but suboptimal
 #   missing  — checked; absent or critically misconfigured
 #   unknown  — could NOT be checked (resolver SERVFAIL / timeout). This says
-#              nothing about the domain's configuration, so it is excluded from
-#              state tracking and never triggers a degradation or recovery alert.
+#              nothing about the domain's configuration, so it never counts as a
+#              degradation or recovery. If it persists, a separate alert says the
+#              check has gone blind.
 _STATUS_ANSI    = {'ok': GREEN, 'warn': YELLOW, 'missing': RED, 'unknown': BLUE}
 _STATUS_SYMBOL  = {'ok': '✓',   'warn': '⚠',   'missing': '✗', 'unknown': '?'}
 _STATUS_LABEL   = {'ok': 'PASS', 'warn': 'WARNING', 'missing': 'FAIL', 'unknown': 'UNVERIFIED'}
@@ -238,8 +249,8 @@ def _validate_fetch_url(url: str) -> tuple:
 # notifications. BIMI is intentionally excluded as it does not affect
 # email deliverability.
 # ---------------------------------------------------------------------------
-DELIVERY_CRITICAL_KEYS = {'mx', 'spf', 'dkim', 'dmarc', 'mta_sts', 'dnssec', 'dane', 'caa',
-                          'cert_expiry'}
+DELIVERY_CRITICAL_KEYS = {'mx', 'spf', 'dkim', 'dmarc', 'mta_sts', 'tls_rpt', 'dnssec', 'dane',
+                          'fcrdns', 'caa', 'cert_expiry', 'smtp_tls'}
 
 # ntfy priority integers (1=min … 5=max) and emoji tags per status
 _NTFY_PRIORITY = {'warn': '3', 'missing': '4', 'ok': '2', 'unknown': '2'}
@@ -265,6 +276,13 @@ _HTTP_HEADERS = {
 # wire, which is important when testing DNS changes with short TTLs.
 _resolver = dns.resolver.Resolver()
 _resolver.cache = None
+
+# As _resolver, but asks the upstream not to validate DNSSEC (the CD flag).
+# An answer here to a query that otherwise fails means validation is what failed.
+_cd_resolver = dns.resolver.Resolver()
+_cd_resolver.cache = None
+_cd_resolver.flags = dns.flags.RD | dns.flags.CD
+_cd_resolver.use_edns(0, dns.flags.DO, 1232)
 
 
 class DnsVerificationError(Exception):
@@ -304,16 +322,17 @@ def _rdata_value(rdata):
     return rdata.to_text()
 
 
-def get_dns_records(domain, record_type):
+def get_dns_records(domain, record_type, max_len=_MAX_DNS_VALUE_LEN):
     """
-    Return the sanitised record values for (domain, record_type).
+    Return the sanitised record values for (domain, record_type), each capped
+    at max_len characters.
 
     Returns [] only when the record is authoritatively absent (NXDOMAIN or
     NODATA). Raises DnsVerificationError when no usable answer was obtained.
     """
     try:
         answers = _resolver.resolve(domain, record_type)
-        return [_sanitise_dns_value(_rdata_value(rdata)) for rdata in answers]
+        return [_sanitise_dns_value(_rdata_value(rdata), max_len) for rdata in answers]
     except (dns.resolver.NoAnswer, dns.resolver.NXDOMAIN):
         return []
     except dns.resolver.NoNameservers as exc:
@@ -335,8 +354,8 @@ def _unverified_result(exc):
         [str(exc)],
         'unknown',
         "This check could not be completed because a DNS lookup failed. "
-        "This is not evidence that the record is missing; the result is "
-        "excluded from status tracking and alerting.",
+        "This is not evidence that the record is missing, so it does not count "
+        "as a change of status.",
         [
             f"Retry later, or query another resolver to compare: "
             f"dig {exc.record_type} {exc.name} @1.1.1.1 and @8.8.8.8",
@@ -589,9 +608,8 @@ def _count_spf_lookups(spf):
     Zero-cost: ip4, ip6, all, exp=, and the v=spf1 version tag. ip4:/ip6:
     address literals never count regardless of their content.
 
-    Counts the top-level record only — does NOT recurse into include:/redirect=
-    targets, so the true effective total across the full evaluation tree can be
-    higher than the figure reported here.
+    Counts the terms of the given text only and does not follow include: or
+    redirect=. _trace_spf() applies it term by term to total the whole tree.
     """
     lookup_prefixes = ('include:', 'exists:', 'redirect=')
     count = 0
@@ -608,6 +626,128 @@ def _count_spf_lookups(spf):
         elif low == 'ptr' or low.startswith('ptr:'):
             count += 1
     return count
+
+
+# The 10-lookup limit applies to the whole include:/redirect= tree. Counting
+# continues past it, so the report can say how far over a record is, but stops
+# here so a hostile record cannot cause unbounded queries.
+_SPF_TRACE_MAX_LOOKUPS = 50
+
+# Largest possible TXT RDATA. SPF is analysed at full length because the
+# display cap would cut off the end of a long record, where 'all' lives.
+_SPF_MAX_LEN = 65535
+
+
+def _get_spf_records(name):
+    """
+    Return the SPF records at 'name', untruncated.
+
+    RFC 7208 §4.5: the version section must be exactly 'v=spf1', followed by a
+    space or the end of the record, so 'v=spf10' is not SPF.
+    """
+    return [r for r in get_dns_records(name, 'TXT', max_len=_SPF_MAX_LEN)
+            if r.lower().split(' ', 1)[0] == 'v=spf1']
+
+
+class _SpfTrace:
+    """
+    What a receiver could encounter when evaluating an SPF record.
+
+    default : result for a sender no other mechanism lists: '-', '~', '?' or
+              '+', or None if it could not be determined
+    source  : where that default comes from, for display
+    lookups : DNS-querying terms across the whole tree (RFC 7208 §4.6.4)
+    errors  : problems below the top level that cause a PermError
+    notes   : targets that could not be followed
+    failure : the DnsVerificationError that cut the trace short, if any
+    """
+
+    def __init__(self):
+        self.default = None
+        self.source  = ''
+        self.lookups = 0
+        self.errors  = []
+        self.notes   = []
+        self.failure = None
+
+
+def _trace_spf(domain, spf):
+    """
+    Follow an SPF record through its include: and redirect= targets.
+
+    Assumes a sender that no a/mx/ip4/ip6/ptr/exists mechanism matches, which
+    is the case that matters for spoofing and also the one that costs the most
+    lookups. An include: whose target passes everyone therefore ends the
+    evaluation, exactly as an 'all' with the same qualifier would.
+
+    Not modelled: void lookups, the per-mx address limit, and macros in
+    targets (their value depends on the message being checked).
+    """
+    trace = _SpfTrace()
+    cache = {}
+
+    def follow(kind, target, path):
+        """Evaluate an include:/redirect= target. Returns (default, source)."""
+        name = target.rstrip('.').lower()
+        shown = f"{kind}{_sanitise_dns_value(target, 253)}"
+        if '%' in name:
+            trace.notes.append(f"{shown} uses macros and was not followed")
+            return None, shown
+        if not name:
+            trace.errors.append(f"{kind} has no target")
+            return None, shown
+        if name in path:
+            trace.errors.append(f"{shown} loops back to a record already being evaluated")
+            return None, shown
+        if trace.failure is not None or trace.lookups > _SPF_TRACE_MAX_LOOKUPS:
+            return None, shown
+        if name not in cache:
+            try:
+                cache[name] = _get_spf_records(name)
+            except DnsVerificationError as exc:
+                trace.failure = exc
+                return None, shown
+            except (dns.exception.DNSException, UnicodeError):
+                trace.errors.append(f"{shown} is not a valid domain name")
+                return None, shown
+        found = cache[name]
+        if len(found) != 1:
+            trace.errors.append(
+                f"{shown} has {len(found) or 'no'} SPF record{'s' if len(found) > 1 else ''}")
+            return None, shown
+        return walk(name, found[0], path | {name})
+
+    def walk(name, record, path):
+        """Evaluate one record left to right. Returns (default, source)."""
+        redirect = None
+        for term in record.split()[1:]:
+            qualifier, bare = (term[0], term[1:]) if term[0] in '+-~?' else ('+', term)
+            low = bare.lower()
+            if low == 'all':
+                # Always matches, so later terms and any redirect= are ignored
+                # (RFC 7208 §5.1).
+                return qualifier, f"'{term}' in the record at {name}"
+            if low.startswith('redirect='):
+                redirect = bare[len('redirect='):]
+                continue
+            trace.lookups += _count_spf_lookups(term)
+            if trace.lookups > _SPF_TRACE_MAX_LOOKUPS:
+                return None, name
+            if low.startswith('include:'):
+                default, source = follow('include:', bare[len('include:'):], path)
+                if default == '+':
+                    return qualifier, source
+        if redirect is not None:
+            trace.lookups += 1
+            return follow('redirect=', redirect, path)
+        # RFC 7208 §4.7: no match and no redirect= behaves like '?all'.
+        return '?', f"no 'all' term in the record at {name}"
+
+    top = domain.rstrip('.').lower()
+    trace.default, trace.source = walk(top, spf, frozenset({top}))
+    trace.errors = list(dict.fromkeys(trace.errors))
+    trace.notes  = list(dict.fromkeys(trace.notes))
+    return trace
 
 
 def _validate_spf_ip_literals(spf):
@@ -660,6 +800,28 @@ def _validate_spf_ip_literals(spf):
 
 def check_mx(domain):
     mx_records = get_dns_records(domain, 'MX')
+    null_count = sum(_is_null_mx(r) for r in mx_records)
+    if mx_records and null_count == len(mx_records):
+        return (
+            mx_records,
+            "ok",
+            "The domain publishes a null MX (RFC 7505), so it deliberately accepts "
+            "no email.",
+            [],
+        )
+    if null_count:
+        return (
+            mx_records,
+            "warn",
+            "A null MX is published alongside other MX records. RFC 7505 §3 does "
+            "not allow this, and senders may handle it differently.",
+            [
+                "If the domain receives email, delete the null MX (the record "
+                "whose target is '.').",
+                "If it does not, delete every other MX record.",
+                "Verify with: dig MX yourdomain.com",
+            ],
+        )
     if mx_records:
         return (
             mx_records,
@@ -683,15 +845,18 @@ def check_mx(domain):
 
 
 def check_spf(domain):
-    txt_records = get_dns_records(domain, 'TXT')
-    spf_records = [r for r in txt_records if r.startswith('v=spf1')]
+    spf_records = _get_spf_records(domain)
     if not spf_records:
         return (
             ["No SPF record found"],
             "missing",
             "No SPF record found. Any mail server can send email claiming to be "
             "from this domain without being rejected by SPF.",
-            [
+            _null_mx_suggestions(domain, [
+                "This domain publishes a null MX. If it sends no mail either, "
+                "publish this TXT record at the domain root: v=spf1 -all",
+                "Verify publication with: dig TXT yourdomain.com | grep spf",
+            ]) or [
                 "Create a DNS TXT record at your domain root containing your SPF policy. "
                 "A typical starting point: v=spf1 include:_spf.yourprovider.com ~all",
                 "Replace the include: value with the mechanism your mail provider "
@@ -702,20 +867,62 @@ def check_spf(domain):
             ],
         )
 
+    if len(spf_records) > 1:
+        return (
+            [_sanitise_dns_value(r) for r in spf_records],
+            "missing",
+            f"{len(spf_records)} SPF records are published at {domain}. When more "
+            "than one exists, receivers return PermError (RFC 7208 §4.5), so the "
+            "domain effectively has no working SPF policy.",
+            [
+                "Merge the records into a single TXT record containing every "
+                "mechanism you need and one 'all' term at the end, then delete "
+                "the others.",
+                "Verify with: dig TXT yourdomain.com (exactly one answer should "
+                "begin with v=spf1).",
+            ],
+        )
+
     spf = spf_records[0]
-    lookup_count = _count_spf_lookups(spf)
+    trace = _trace_spf(domain, spf)
+    lookup_count = trace.lookups
+    lookup_text = (f"more than {_SPF_TRACE_MAX_LOOKUPS}"
+                   if lookup_count > _SPF_TRACE_MAX_LOOKUPS else str(lookup_count))
     ip_errors = _validate_spf_ip_literals(spf)
-    records = [spf, f"DNS Lookups: {lookup_count}/10"]
+    records = [_sanitise_dns_value(spf), f"DNS Lookups: {lookup_text}/10"]
     for err in ip_errors:
         records.append(f"Syntax: {err}")
+    records.extend(f"PermError: {err}" for err in trace.errors)
+    records.extend(f"Note: {note}" for note in trace.notes)
+    if trace.failure is not None:
+        records.append(f"Incomplete: {trace.failure}")
+
+    # Problems that are certain are graded first. A failed lookup further down
+    # the tree must not hide them behind 'unverified'.
+    if trace.default == '+':
+        return (
+            records,
+            "missing",
+            "SPF authorises every server on the internet to send as this domain: "
+            f"{trace.source} passes any sender. Spoofed mail passes SPF, and "
+            "DMARC too when the envelope domain is aligned.",
+            [
+                "Replace the permissive 'all' with -all (or ~all while testing). A "
+                "bare 'all' with no qualifier means +all.",
+                "If it comes from an include: or redirect= target, remove that term "
+                "or ask its operator to correct their record.",
+                "List only the servers that send your mail, then verify with: "
+                "dig TXT yourdomain.com | grep spf",
+            ],
+        )
 
     if lookup_count > 10:
         return (
             records,
             "warn",
-            f"SPF record has {lookup_count} DNS lookups, exceeding the RFC 7208 "
-            "limit of 10. Receiving servers may discard the record entirely, "
-            "allowing spoofed mail to pass SPF checks.",
+            f"SPF needs {lookup_text} DNS lookups including nested includes, "
+            "exceeding the RFC 7208 limit of 10. Receivers that reach the limit "
+            "return PermError, so legitimate mail can fail SPF.",
             [
                 "Use an SPF flattening tool (e.g. dmarcian SPF Surveyor, mxtoolbox) "
                 "to resolve include: chains into direct IP ranges, reducing lookup "
@@ -748,11 +955,71 @@ def check_spf(domain):
             ],
         )
 
+    if trace.errors:
+        return (
+            records,
+            "warn",
+            f"{len(trace.errors)} include: or redirect= target(s) cannot be "
+            "evaluated. Receivers that reach one return PermError (RFC 7208 §5.2, "
+            "§6.1), so legitimate mail can fail SPF.",
+            [
+                "Remove or correct each target listed above. A target with no SPF "
+                "record is often left over from a provider you no longer use.",
+                "Check a target with: dig TXT <target> | grep spf",
+            ],
+        )
+
+    if trace.default == '?':
+        return (
+            records,
+            "warn",
+            "SPF takes no position on servers it does not list: "
+            f"{trace.source} gives a neutral result, so spoofed mail is not "
+            "failed by SPF.",
+            [
+                "End the record with ~all (softfail) while testing, then -all "
+                "(hardfail) once every legitimate sender is covered.",
+                "Verify the published record with: dig TXT yourdomain.com | grep spf",
+            ],
+        )
+
+    if trace.failure is not None:
+        raise trace.failure
+
+    if trace.default is None:
+        return (
+            records,
+            "unknown",
+            "The policy for unlisted senders could not be determined, because it "
+            f"depends on {trace.source}, whose value changes with each message.",
+            [
+                "Test the record with a real sender address using an SPF "
+                "evaluator that expands macros.",
+            ],
+        )
+
+    # Softfail is a reasonable choice for a domain that sends mail. One that
+    # publishes a null MX has no legitimate senders to protect.
+    if trace.default == '~' and _has_null_mx(domain):
+        return (
+            records,
+            "warn",
+            "The domain publishes a null MX (RFC 7505), but its SPF record only "
+            f"softfails unlisted senders ({trace.source}).",
+            [
+                "If the domain sends no mail, publish exactly: v=spf1 -all",
+                "If it does send mail, remove the null MX and publish a real one: "
+                "receivers may reject mail from a domain that cannot receive "
+                "replies (RFC 7505 §4.2).",
+            ],
+        )
+
+    result = "fail (-all)" if trace.default == '-' else "softfail (~all)"
     return (
         records,
         "ok",
-        f"SPF record is valid with {lookup_count} DNS lookup(s) "
-        "(limit is 10, RFC 7208). Authorised senders are correctly defined.",
+        f"SPF record is valid with {lookup_count} DNS lookup(s) including nested "
+        f"includes (limit is 10, RFC 7208). Senders it does not list get {result}.",
         [],
     )
 
@@ -803,10 +1070,33 @@ def _dkim_key_state(record):
     return 'revoked' if tags['p'] == '' else 'live'
 
 
+def _is_null_mx(record):
+    """True if an 'MX' record value is a null MX (RFC 7505: '0 .')."""
+    return record.split()[-1:] == ['.']
+
+
 def _has_null_mx(domain):
-    """True if the domain publishes only a null MX (RFC 7505: '0 .')."""
+    """
+    True if the domain publishes only a null MX (RFC 7505: '0 .').
+
+    Raises DnsVerificationError if the MX lookup fails. Callers whose grade
+    depends on the answer should let that propagate.
+    """
     mx = get_dns_records(domain, 'MX')
-    return bool(mx) and all(r.split()[-1] == '.' for r in mx)
+    return bool(mx) and all(_is_null_mx(r) for r in mx)
+
+
+def _null_mx_suggestions(domain, suggestions):
+    """
+    Return 'suggestions' if the domain publishes a null MX, else None.
+
+    For use where the grade is FAIL either way and only the advice differs, so
+    a failed MX lookup must not turn a known problem into 'unverified'.
+    """
+    try:
+        return suggestions if _has_null_mx(domain) else None
+    except DnsVerificationError:
+        return None
 
 
 _DKIM_STATE_NOTE = {
@@ -934,15 +1224,206 @@ def _dkim_only_revoked(domain, all_records, revoked):
     )
 
 
+_DMARC_NULL_MX_ADVICE = [
+    "This domain publishes a null MX. If it sends no mail either, there is nothing "
+    "to monitor first: publish v=DMARC1; p=reject; at _dmarc.yourdomain.com.",
+    "Pair it with v=spf1 -all at the domain root.",
+    "Verify with: dig TXT _dmarc.yourdomain.com",
+]
+
+
+def _dmarc_not_fully_enforced(tags):
+    """
+    Return why the published p= policy is not applied in full, or None.
+
+    t=y (RFC 9989 §4.7) asks receivers to apply the policy one level down:
+    reject becomes quarantine, quarantine becomes none. pct= (RFC 7489 §6.3)
+    did a similar job and was removed by RFC 9989, so receivers now disagree
+    about it. An invalid value of either is ignored, as receivers do.
+    """
+    if tags.get('t') == 'y':
+        return "t=y marks the policy as being tested"
+    pct = tags.get('pct', '')
+    if re.fullmatch(r'[0-9]{1,3}', pct) and int(pct) < 100:
+        return f"pct={int(pct)} limits the policy to {int(pct)}% of failing mail"
+    return None
+
+
+def _dmarc_tags(records):
+    """
+    Return the tags of the one DMARC record in 'records' with values in their
+    original case, or None unless exactly one record is valid.
+
+    Receivers discard every record when more than one is valid.
+    """
+    valid = []
+    for record in records:
+        tags = {name.lower(): value for name, value in _parse_tag_list(record).items()}
+        if next(iter(tags), None) == 'v' and tags['v'].lower() == 'dmarc1':
+            valid.append(tags)
+    return valid[0] if len(valid) == 1 else None
+
+
+def _parse_report_uris(value, schemes):
+    """
+    Split a rua=/ruf= value into (uri, host, error) tuples.
+
+    Shared by DMARC and TLS-RPT. Exactly one of host and error is set. The
+    obsolete DMARC '!10m' size suffix is dropped, as receivers do.
+    """
+    parsed = []
+    for uri in filter(None, (part.strip() for part in value.split(','))):
+        shown = _sanitise_tag_value(uri, 200)
+        try:
+            parts = urlparse(re.sub(r'![0-9]+[kmgt]?$', '', uri, flags=re.IGNORECASE))
+            if parts.scheme not in schemes:
+                allowed = ' or '.join(f"{scheme}:" for scheme in schemes)
+                parsed.append((shown, None, f"is not a {allowed} URI"))
+                continue
+            if parts.scheme == 'mailto':
+                local, _, host = unquote(parts.path).rpartition('@')
+                if not local:
+                    raise ValueError("no address")
+            else:
+                host = parts.hostname or ''
+            parsed.append((shown, validate_domain(host), None))
+        except ValueError:
+            parsed.append((shown, None, "is malformed"))
+    return parsed
+
+
+def _organizational_domain(name):
+    """
+    Find a name's Organizational Domain with the RFC 9989 §4.10 tree walk.
+
+    May raise DnsVerificationError.
+    """
+    labels = name.split('.')
+    found  = name
+    start  = True
+    while labels:
+        current = '.'.join(labels)
+        tags = _dmarc_tags(get_dns_records(f"_dmarc.{current}", 'TXT'))
+        if tags:
+            psd = tags.get('psd', '').lower()
+            if psd == 'n':
+                return current
+            if psd == 'y' and not start:
+                return '.'.join(name.split('.')[-(len(labels) + 1):])
+            found = current             # the shortest name with a record wins
+        start  = False
+        labels = labels[1:] if len(labels) <= 8 else labels[-7:]
+    return found
+
+
+def _same_organization(domain, host):
+    """
+    True if both names belong to one organisation, so that reports between
+    them need no authorisation.
+
+    A name and its own subdomain are taken as the same organisation without
+    walking the tree. May raise DnsVerificationError.
+    """
+    if domain == host or domain.endswith('.' + host) or host.endswith('.' + domain):
+        return True
+    return _organizational_domain(domain) == _organizational_domain(host)
+
+
+def _report_authorisation(domain, host):
+    """
+    Check that 'host' agrees to receive DMARC reports about 'domain'
+    (RFC 9990 §4, RFC 9991 §5). Returns None if it does, else the problem.
+
+    May raise DnsVerificationError.
+    """
+    name = f"{domain}._report._dmarc.{host}"
+    if len(name) > 253:
+        return "cannot be authorised because the record name would be too long"
+    # Several records may be published here, unlike at _dmarc.<domain>.
+    grants = [tags for tags in (_dmarc_tags([r]) for r in get_dns_records(name, 'TXT')) if tags]
+    if not grants:
+        return f"has not authorised reports for this domain (no record at {name})"
+    for tags in grants:
+        for _, override, error in _parse_report_uris(tags.get('rua', ''), ('mailto',)):
+            if error or override != host:
+                return f"redirects reports to a different host in the record at {name}"
+    return None
+
+
+def _check_dmarc_reporting(domain, tags):
+    """
+    Check every rua= and ruf= destination.
+
+    Returns (lines, problems, failure): report lines, the number of
+    destinations that will not receive reports, and the DnsVerificationError
+    if any of them could not be verified.
+    """
+    lines, problems, failure = [], 0, None
+    external = {}
+    for tag in ('rua', 'ruf'):
+        for uri, host, error in _parse_report_uris(tags.get(tag, ''), ('mailto',)):
+            if error is None:
+                try:
+                    if host not in external:
+                        external[host] = (
+                            (False, None) if _same_organization(domain, host)
+                            else (True, _report_authorisation(domain, host)))
+                    is_external, error = external[host]
+                    if error is None:
+                        if is_external:
+                            lines.append(f"{tag}: {host} has authorised reports for this domain")
+                        continue
+                except DnsVerificationError as exc:
+                    failure = exc
+                    lines.append(f"{tag}: authorisation at {host} could not be verified: "
+                                 f"{exc.reason}")
+                    continue
+                error = f"{host} {error}"
+            else:
+                error = f"{uri} {error}"
+            problems += 1
+            lines.append(f"{tag}: {error}")
+    return lines, problems, failure
+
+
 def check_dmarc(domain):
+    """Grade the DMARC policy, then check that its reports can be delivered."""
     dmarc_records = get_dns_records(f"_dmarc.{domain}", 'TXT')
+    result = _grade_dmarc_policy(domain, dmarc_records)
+    tags   = _dmarc_tags(dmarc_records)
+    if tags is None:
+        return result
+
+    records, status, summary, suggestions = result
+    lines, problems, failure = _check_dmarc_reporting(domain, tags)
+    records = records + lines
+    if problems:
+        summary += (
+            f" {problems} report destination(s) will not receive reports: receivers "
+            "ignore a destination that is invalid or has not agreed to accept them."
+        )
+        suggestions = suggestions + [
+            "For each unauthorised destination, ask the report provider to publish "
+            "the TXT record 'v=DMARC1;' at the name shown, or remove the address. "
+            "This often breaks after changing provider.",
+            "Verify with: dig TXT yourdomain.com._report._dmarc.<report host>",
+        ]
+        if status == 'ok':
+            status = 'warn'
+    elif failure is not None and status == 'ok':
+        raise failure
+    return records, status, summary, suggestions
+
+
+def _grade_dmarc_policy(domain, dmarc_records):
+    """Grade the published policy, without looking at report destinations."""
     if not dmarc_records:
         return (
             ["No DMARC record found"],
             "missing",
             "No DMARC record found. Without DMARC, SPF and DKIM results cannot be "
             "used to protect against direct domain spoofing.",
-            [
+            _null_mx_suggestions(domain, _DMARC_NULL_MX_ADVICE) or [
                 "Start with a monitoring-only record to observe traffic without "
                 "affecting delivery: v=DMARC1; p=none; rua=mailto:dmarc@yourdomain.com",
                 "The rua= address will receive aggregate XML reports from receiving "
@@ -1007,7 +1488,7 @@ def check_dmarc(domain):
             "missing",
             "DMARC policy is 'none' — monitoring mode only. Unauthenticated or "
             "spoofed mail will still be delivered to recipients.",
-            [
+            _null_mx_suggestions(domain, _DMARC_NULL_MX_ADVICE) or [
                 "Review your DMARC aggregate reports (sent to the rua= address) to "
                 "identify all legitimate mail flows before enforcing.",
                 "Change p=none to p=quarantine as the next step — this routes "
@@ -1020,6 +1501,67 @@ def check_dmarc(domain):
         )
 
     if policy in ("quarantine", "reject"):
+        partial = _dmarc_not_fully_enforced(tags)
+        if partial:
+            weaker = "quarantine" if policy == "reject" else "none"
+            return (
+                records,
+                "warn",
+                f"DMARC publishes p={policy}, but {partial}. Depending on which "
+                f"DMARC version they implement, some receivers will treat "
+                f"spoofed mail as p={weaker}.",
+                [
+                    "Once your aggregate reports show legitimate mail passing, remove "
+                    "the t= or pct= tag so the policy applies in full.",
+                    "pct= was removed from DMARC by RFC 9989: receivers that follow it "
+                    "ignore the tag and apply the full policy. Use t=y for testing.",
+                    "Verify with: dig TXT _dmarc.yourdomain.com",
+                ],
+            )
+
+        # Strict p=reject passes whatever the MX says, so skip the lookup there.
+        strict_reject = policy == "reject" and aspf == adkim == "s"
+        if not strict_reject and _has_null_mx(domain):
+            if policy == "quarantine":
+                return (
+                    records,
+                    "warn",
+                    "The domain publishes a null MX (RFC 7505), but its DMARC policy "
+                    "is p=quarantine. With no legitimate mail to protect, spoofed "
+                    "mail can be rejected outright.",
+                    _DMARC_NULL_MX_ADVICE,
+                )
+            # Alignment mode is irrelevant when nothing legitimate is sent. A
+            # weaker subdomain policy is not, so that falls through.
+            if all(tags.get(tag, 'reject') == 'reject' for tag in ('sp', 'np')):
+                return (
+                    records,
+                    "ok",
+                    "DMARC rejects all mail claiming to be from this domain "
+                    "(p=reject), which is the recommended policy for a domain that "
+                    "publishes a null MX (RFC 7505).",
+                    [],
+                )
+
+        # Subdomains use sp=, and names that do not exist use np= (falling back
+        # to sp=), so either one set to none leaves those names spoofable.
+        exposed = [f"{tag}=none" for tag in ('sp', 'np') if tags.get(tag) == 'none']
+        if exposed:
+            return (
+                records,
+                "warn",
+                f"DMARC is enforced for this domain (p={policy}), but "
+                f"{' and '.join(exposed)} leaves "
+                f"{'subdomains' if 'sp=none' in exposed else 'non-existent subdomains'} "
+                "unprotected, so names such as billing.yourdomain.com can be spoofed.",
+                [
+                    f"Remove {' and '.join(exposed)} so subdomains inherit p={policy}.",
+                    "If one subdomain needs a weaker policy, publish a DMARC record "
+                    "for that name instead: it overrides sp=.",
+                    "Verify with: dig TXT _dmarc.yourdomain.com",
+                ],
+            )
+
         action = "rejected outright" if policy == "reject" else "sent to quarantine"
         if aspf == "s" and adkim == "s":
             return (
@@ -1341,19 +1883,401 @@ def check_mta_sts(domain):
 
 
 # ---------------------------------------------------------------------------
+# SMTP TLS Reporting (RFC 8460)
+# ---------------------------------------------------------------------------
+
+def _inbound_tls_policies(domain):
+    """
+    Name the policies that make senders refuse to deliver over bad TLS:
+    'MTA-STS' and/or 'DANE'.
+
+    Used only to word the advice, so a failed lookup counts as absent.
+    """
+    active = []
+    try:
+        if any(r.lower().startswith('v=stsv1')
+               for r in get_dns_records(f"_mta-sts.{domain}", 'TXT')):
+            active.append('MTA-STS')
+    except DnsVerificationError:
+        pass
+    try:
+        if any(get_dns_records(f"_25._tcp.{host}", 'TLSA')
+               for _, host in _sorted_mx_hosts(domain)[:5]):
+            active.append('DANE')
+    except DnsVerificationError:
+        pass
+    return active
+
+
+def check_tls_rpt(domain):
+    """
+    Check the TLS-RPT record, which asks senders to report failed TLS.
+
+    RFC 8460 has no equivalent of DMARC's external destination check: a
+    destination in another domain is valid as it stands.
+    """
+    name        = f"_smtp._tls.{domain}"
+    txt_records = get_dns_records(name, 'TXT')
+
+    if not txt_records:
+        if _has_null_mx(domain):
+            return (
+                ["Null MX published; TLS-RPT does not apply"],
+                "ok",
+                "The domain publishes a null MX (RFC 7505) and accepts no inbound "
+                "mail, so there are no TLS failures to report.",
+                [],
+            )
+        active = _inbound_tls_policies(domain)
+        if active:
+            why = (f"{' and '.join(active)} can make senders refuse to deliver mail, "
+                   "but without TLS-RPT you will not be told when that happens.")
+        else:
+            why = "Senders cannot tell you when TLS to your mail servers fails."
+        return (
+            [f"No TLS-RPT record found at {name}"],
+            "warn",
+            f"TLS-RPT is not configured. {why}",
+            [
+                "Publish a TXT record at _smtp._tls.yourdomain.com: "
+                "v=TLSRPTv1; rua=mailto:tlsrpt@yourdomain.com",
+                "Reports arrive daily as JSON from senders that support it, "
+                "including Google and Microsoft.",
+                "Verify with: dig TXT _smtp._tls.yourdomain.com",
+            ],
+        )
+
+    # RFC 8460 §3: the version is case-sensitive and must come first. Other
+    # records are discarded, and exactly one must remain.
+    valid = [r for r in txt_records if re.match(r'v=TLSRPTv1[ \t]*;', r)]
+    if len(valid) != 1:
+        problem = (
+            f"{len(valid)} TLS-RPT records are published at {name}" if valid else
+            f"The TXT record at {name} does not begin with 'v=TLSRPTv1;'")
+        return (
+            txt_records,
+            "missing",
+            f"{problem}. Senders need exactly one valid record, so they act as if "
+            "TLS-RPT is not configured (RFC 8460 §3).",
+            [
+                "Publish exactly one record, with this capitalisation: "
+                "v=TLSRPTv1; rua=mailto:tlsrpt@yourdomain.com",
+                "Verify with: dig TXT _smtp._tls.yourdomain.com",
+            ],
+        )
+
+    # Field names are case-sensitive too.
+    uris   = _parse_report_uris(_parse_tag_list(valid[0]).get('rua', ''), ('mailto', 'https'))
+    errors = [f"rua: {uri} {error}" for uri, _, error in uris if error]
+    usable = len(uris) - len(errors)
+    records = valid + errors
+
+    if not usable:
+        return (
+            records,
+            "missing",
+            "The TLS-RPT record has no usable rua= destination, so no reports can "
+            "be sent.",
+            [
+                "Add a mailto: or https: destination, e.g.: "
+                "v=TLSRPTv1; rua=mailto:tlsrpt@yourdomain.com",
+                "Separate several destinations with commas.",
+            ],
+        )
+    if errors:
+        return (
+            records,
+            "warn",
+            f"TLS-RPT is configured, but {len(errors)} of its {len(uris)} "
+            "destinations cannot be used.",
+            ["Correct or remove each destination listed above. Only mailto: and "
+             "https: URIs are allowed."],
+        )
+    return (
+        records,
+        "ok",
+        f"TLS-RPT is configured with {usable} report destination(s). Senders that "
+        "support it will report TLS failures.",
+        [],
+    )
+
+
+# ---------------------------------------------------------------------------
 # DNSSEC (RFC 4033-4035)
 # ---------------------------------------------------------------------------
 
+# DS digest types (RFC 4509, RFC 6605). SHA-1 is obsolete for new records but
+# validators still accept it, so it counts when deciding whether a DS matches.
+_DS_DIGESTS = {1: hashlib.sha1, 2: hashlib.sha256, 4: hashlib.sha384}
+
+
+def _ds_matches_dnskey(domain, ds_text, dnskey_text):
+    """
+    True if a DS record refers to a DNSKEY (RFC 4034 §5.1.4), or None if the
+    DS uses a digest type this tool cannot compute.
+    """
+    ds  = dns.rdata.from_text(dns.rdataclass.IN, dns.rdatatype.DS, ds_text)
+    key = dns.rdata.from_text(dns.rdataclass.IN, dns.rdatatype.DNSKEY, dnskey_text)
+    digest = _DS_DIGESTS.get(int(ds.digest_type))
+    if digest is None:
+        return None
+    if ds.algorithm != key.algorithm or ds.key_tag != dns.dnssec.key_id(key):
+        return False
+    owner = dns.name.from_text(domain).canonicalize().to_wire()
+    return digest(owner + key.to_wire()).digest() == ds.digest
+
+
+# Remaining signature lifetime, as a share of the whole validity period, below
+# which re-signing looks overdue. A share is used because lifetimes vary from
+# about a day (online signers) to a month: a fixed 48 hours would always warn
+# on the former. Common signers renew with 20-50% left (BIND: 5 of 14 days).
+_RRSIG_WARN_SHARE     = 0.15
+_RRSIG_CRITICAL_SHARE = 0.05
+
+_MAX_NAMESERVERS = 8
+
+
+def _query_signatures(server_ip, name, rdtype, timeout=3):
+    """
+    Ask one authoritative server for a record set with its signatures.
+
+    Returns (has_records, signatures), where signatures are the RRSIG rdata
+    covering rdtype. Returns (False, []) for an absent record or a referral.
+    Raises OSError or DNSException if there is no usable answer.
+    """
+    query = dns.message.make_query(name, rdtype, want_dnssec=True, payload=1232)
+    query.flags &= ~dns.flags.RD
+    response, _ = dns.query.udp_with_fallback(query, server_ip, timeout=timeout)
+    if response.rcode() not in (dns.rcode.NOERROR, dns.rcode.NXDOMAIN):
+        raise dns.exception.DNSException(f"answered {dns.rcode.to_text(response.rcode())}")
+    return _signatures_in(response, name, rdtype)
+
+
+def _signatures_in(response, name, rdtype):
+    """Extract (has_records, signatures) for one name and type from a response."""
+    owner, wanted = dns.name.from_text(name), dns.rdatatype.from_text(rdtype)
+    has_records, signatures = False, []
+    for rrset in response.answer:
+        if rrset.name != owner:
+            continue
+        if rrset.rdtype == wanted:
+            has_records = True
+        elif rrset.rdtype == dns.rdatatype.RRSIG:
+            signatures.extend(sig for sig in rrset if sig.type_covered == wanted)
+    return has_records, signatures
+
+
+def _validation_is_failing(name, rdtype):
+    """
+    True if a lookup that failed succeeds once DNSSEC validation is turned off,
+    which means the resolver rejected the signatures.
+
+    The normal lookup is repeated last, so that a fault which clears by itself
+    in the meantime is not blamed on DNSSEC.
+    """
+    try:
+        _cd_resolver.resolve(name, rdtype, raise_on_no_answer=False)
+    except dns.resolver.NXDOMAIN:
+        pass
+    except (dns.exception.DNSException, OSError):
+        return False
+    try:
+        get_dns_records(name, rdtype)
+    except DnsVerificationError:
+        return True
+    return False
+
+
+def _signed_names(domain):
+    """The (name, type) record sets whose signatures matter for mail."""
+    names = [(domain, 'DNSKEY'), (domain, 'SOA'), (domain, 'MX')]
+    for _, host in _sorted_mx_hosts(domain)[:5]:
+        if _mx_is_self_hosted(domain, host):
+            names.append((f"_25._tcp.{host}", 'TLSA'))
+    return names
+
+
+def _grade_signatures(answers, now):
+    """
+    Grade the signatures one server returned.
+
+    answers: list of (name, rdtype, signatures) for record sets that exist.
+    Returns (status, text). A record set counts as signed until its
+    longest-lived valid signature expires, because one is enough.
+    """
+    worst = ('ok', None, '')
+    for name, rdtype, signatures in answers:
+        what = f"{rdtype} at {name}"
+        current = [s for s in signatures if s.inception <= now < s.expiration]
+        if not signatures:
+            return 'missing', f"{what} is not signed"
+        if not current:
+            newest = max(signatures, key=lambda s: s.expiration)
+            if newest.expiration <= now:
+                return 'missing', f"signature on {what} EXPIRED {_utc(newest.expiration)}"
+            return 'missing', (f"signature on {what} is not valid until "
+                               f"{_utc(newest.inception)}")
+        best  = max(current, key=lambda s: s.expiration)
+        share = (best.expiration - now) / (best.expiration - best.inception)
+        if worst[1] is None or share < worst[1]:
+            status = ('missing' if share < _RRSIG_CRITICAL_SHARE else
+                      'warn' if share < _RRSIG_WARN_SHARE else 'ok')
+            worst = (status, share, (
+                f"earliest signature expiry {_utc(best.expiration)} "
+                f"({(best.expiration - now) / 3600:.0f}h left, {share:.0%} of its "
+                f"lifetime; {what})"))
+    return worst[0], worst[2]
+
+
+def _utc(timestamp):
+    return datetime.fromtimestamp(timestamp, timezone.utc).strftime('%Y-%m-%d %H:%M UTC')
+
+
+def _check_signatures(domain):
+    """
+    Check signature lifetimes on every authoritative server of a signed zone.
+
+    The servers are asked directly because a validating resolver hides expired
+    signatures behind SERVFAIL, a caching one can return old ones, and one
+    stale secondary only breaks the domain for some users. If none can be
+    reached (outbound port 53 blocked), the resolver is asked instead.
+
+    Returns (lines, status, server_count), with status 'unknown' if no
+    signature could be read. May raise DnsVerificationError.
+    """
+    names = _signed_names(domain)
+    now   = time.time()
+    lines, statuses = [], []
+
+    for host in sorted({r.rstrip('.').lower() for r in get_dns_records(domain, 'NS')}
+                       )[:_MAX_NAMESERVERS]:
+        try:
+            addresses = get_dns_records(host, 'A') + get_dns_records(host, 'AAAA')
+        except DnsVerificationError as exc:
+            lines.append(f"? {host}: address lookup failed: {exc.reason}")
+            continue
+        error = "no address record"
+        for address in addresses[:2]:
+            try:
+                answers = []
+                for name, rdtype in names:
+                    has_records, signatures = _query_signatures(address, name, rdtype)
+                    if has_records:
+                        answers.append((name, rdtype, signatures))
+            except (OSError, dns.exception.DNSException) as exc:
+                error = _sanitise_dns_value(str(exc), 120) or type(exc).__name__
+                continue
+            if not answers:
+                error = "returned no records for this zone"
+                continue
+            status, text = _grade_signatures(answers, now)
+            symbol = {'ok': '✓', 'warn': '⚠', 'missing': '✗'}[status]
+            lines.append(f"{symbol} {host}: {text}")
+            statuses.append(status)
+            break
+        else:
+            lines.append(f"? {host}: could not be checked: {error}")
+
+    if not statuses:
+        answers = []
+        for name, rdtype in names:
+            try:
+                response = _cd_resolver.resolve(name, rdtype, raise_on_no_answer=False).response
+            except (dns.exception.DNSException, OSError):
+                continue
+            has_records, signatures = _signatures_in(response, name, rdtype)
+            # Some resolvers strip signatures, so none here proves nothing.
+            if has_records and signatures:
+                answers.append((name, rdtype, signatures))
+        if not answers:
+            return lines, 'unknown', 0
+        status, text = _grade_signatures(answers, now)
+        lines.append(f"Resolver (no authoritative server could be reached): {text}")
+        return lines, status, 1
+
+    return lines, max(statuses, key=lambda s: _STATUS_SEVERITY[s]), len(statuses)
+
+
 def check_dnssec(domain):
     """
-    Check DNSSEC by looking for DNSKEY records at the apex.
+    Check the zone's chain to its parent, then its signature lifetimes.
 
-    This is a structural check only — it does not walk the chain of trust
-    from the root. For a full validation use 'dig +dnssec' or a validating
-    resolver.
+    A lookup that fails only while DNSSEC validation is on is a DNSSEC fault,
+    not a resolver fault, so it is graded FAIL rather than unverified.
+    """
+    try:
+        records, status, summary, suggestions = _check_dnssec_chain(domain)
+        if status != 'ok':
+            return records, status, summary, suggestions
+        lines, sig_status, servers = _check_signatures(domain)
+    except DnsVerificationError as exc:
+        if not _validation_is_failing(exc.name, exc.record_type):
+            raise
+        return (
+            [str(exc), "The same lookup succeeds with DNSSEC validation turned off"],
+            "missing",
+            "DNSSEC validation is failing for this domain, so it is unreachable for "
+            "anyone using a validating resolver.",
+            [
+                "Check for expired signatures and a mismatched DS record: "
+                "delv yourdomain.com, or https://dnsviz.net/",
+                "Compare: dig yourdomain.com SOA, then the same with +cd",
+                "If you cannot fix signing quickly, removing the DS record at your "
+                "registrar makes the domain unsigned but reachable.",
+            ],
+        )
+
+    records = records + lines
+    if sig_status == 'ok':
+        return records, 'ok', (
+            f"{summary} Signatures are current on the {servers} server(s) checked."), []
+    if sig_status == 'unknown':
+        return records, 'unknown', (
+            "The zone's keys and DS record match, but its signatures could not be "
+            "read, so their expiry is unverified."), [
+                "Check that this host can reach the zone's name servers on port 53 "
+                "(UDP and TCP)."]
+    if sig_status == 'warn':
+        summary = ("DNSSEC signatures are close to expiry and have not been renewed. "
+                   "When they expire, validating resolvers stop resolving this domain.")
+    else:
+        summary = ("DNSSEC signatures are missing, expired or about to expire on at "
+                   "least one authoritative server. Validating resolvers reject its "
+                   "answers.")
+    return records, sig_status, summary, [
+        "Check that the signer is running and can write to the zone, then re-sign it.",
+        "If only some servers are affected, zone transfers to them have stopped: "
+        "compare the SOA serial on each one.",
+        "Inspect a signature with: dig +dnssec SOA yourdomain.com @<name server>",
+    ]
+
+
+def _check_dnssec_chain(domain):
+    """
+    Check that the domain is signed and that the parent zone vouches for it.
+
+    A signed zone protects nothing until its parent publishes a DS record
+    matching one of its keys. The chain above the parent is not walked.
     """
     try:
         dnskey_records = get_dns_records(domain, 'DNSKEY')
+        ds_records     = get_dns_records(domain, 'DS')
+
+        if ds_records and not dnskey_records:
+            return (
+                [f"DS: {r}" for r in ds_records] + ["No DNSKEY records found"],
+                "missing",
+                "The parent zone publishes a DS record but the domain has no DNSKEY "
+                "records. Validating resolvers treat every answer for this domain as "
+                "bogus, so it is unreachable for their users.",
+                [
+                    "If DNSSEC was switched off, remove the DS record at your "
+                    "registrar now.",
+                    "If the domain should be signed, restore signing at your DNS "
+                    "provider with the key the DS record refers to.",
+                    "Compare: dig DS yourdomain.com and dig DNSKEY yourdomain.com",
+                ],
+            )
 
         if not dnskey_records:
             return (
@@ -1375,13 +2299,54 @@ def check_dnssec(domain):
 
         results = [f"Found {len(dnskey_records)} DNSKEY record(s)"]
         results.extend(dnskey_records[:2])  # Show first 2 DNSKEY records
-        results.append("DNSSEC structure: DNSKEY records published")
+        results.extend(f"DS: {r}" for r in ds_records)
 
+        if not ds_records:
+            return (
+                results + ["No DS record at the parent zone"],
+                "missing",
+                "The zone is signed but its parent publishes no DS record, so the "
+                "chain of trust is broken and resolvers treat the domain as "
+                "unsigned. DNSSEC and DANE provide no protection.",
+                [
+                    "Copy the DS record from your DNS provider to your registrar. "
+                    "This is a separate step from enabling signing.",
+                    "Verify with: dig DS yourdomain.com",
+                ],
+            )
+
+        matches = [_ds_matches_dnskey(domain, ds, key)
+                   for ds in ds_records for key in dnskey_records]
+        if True not in matches:
+            if None in matches:
+                return (
+                    results,
+                    "warn",
+                    "The DS record could not be matched to a published key because it "
+                    "uses a digest type this tool does not support.",
+                    ["Check the chain with a full validator, e.g.: delv yourdomain.com"],
+                )
+            return (
+                results + ["No DS record matches a published DNSKEY"],
+                "missing",
+                "The DS record at the parent does not match any key the zone "
+                "publishes. Validating resolvers treat every answer for this domain "
+                "as bogus, so it is unreachable for their users.",
+                [
+                    "This usually follows a key rollover or a change of DNS provider. "
+                    "Replace the DS record at your registrar with the one for the "
+                    "current key.",
+                    "Compare the key tags: dig DS yourdomain.com and "
+                    "dig +multi DNSKEY yourdomain.com",
+                ],
+            )
+
+        results.append("Chain: DS record at the parent matches a published DNSKEY")
         return (
             results,
             "ok",
-            "DNSSEC is enabled and DNSKEY records are published. DNS responses "
-            "can be cryptographically verified.",
+            "DNSSEC is enabled: the zone publishes its keys and the parent's DS "
+            "record matches one of them.",
             [],
         )
     except DnsVerificationError:
@@ -2508,6 +3473,173 @@ def format_provider_table():
 
 
 # ---------------------------------------------------------------------------
+# Forward-confirmed reverse DNS
+#
+# Receivers look at the address mail comes FROM. MX hosts are where mail goes
+# TO, and the two are the same only on a single-server setup. So the check
+# starts from the addresses SPF authorises individually, and treats MX hosts
+# as senders only when SPF says so.
+# ---------------------------------------------------------------------------
+
+_MAX_PTR_ADDRESSES = 20
+
+
+def _addresses_of(host):
+    """
+    Return a host's IPv4 and IPv6 addresses. A name that is not valid in DNS
+    has none. May raise DnsVerificationError.
+    """
+    try:
+        return [ipaddress.ip_address(a)
+                for a in get_dns_records(host, 'A') + get_dns_records(host, 'AAAA')]
+    except (dns.exception.DNSException, UnicodeError):
+        return []
+
+
+def _mail_addresses(domain, assume_self_hosted):
+    """
+    Collect the mail server addresses whose reverse DNS the operator controls.
+
+    Returns (addresses, notes, failed): a dict of address -> (sends, origin),
+    lines for the report, and whether a lookup failed. Ranges in SPF are
+    skipped, because nothing says which of their addresses are in use, and so
+    is a bare 'a', which usually names the web server.
+    """
+    addresses, notes, failed = {}, [], False
+
+    def add(found, sends, origin):
+        for address in found:
+            if address not in addresses or (sends and not addresses[address][0]):
+                addresses[address] = (sends, origin)
+
+    def add_host(host, sends, origin):
+        nonlocal failed
+        try:
+            add(_addresses_of(host), sends, origin)
+        except DnsVerificationError as exc:
+            notes.append(f"? {host}: address lookup could not be verified: {exc.reason}")
+            failed = True
+
+    mx_sends = False
+    spf_records = _get_spf_records(domain)
+    for term in (spf_records[0].split()[1:] if len(spf_records) == 1 else []):
+        low = term.lower().removeprefix('+')
+        if low == 'mx':
+            mx_sends = True
+        elif low.startswith(('ip4:', 'ip6:')):
+            try:
+                network = ipaddress.ip_network(low[4:], strict=False)
+            except ValueError:
+                continue                    # reported by the SPF check
+            if network.num_addresses == 1:
+                add([network.network_address], True, 'SPF')
+        elif low.startswith('a:') and '/' not in low and '%' not in low:
+            add_host(low[2:].rstrip('.'), True, f"SPF {low}")
+
+    for _, host in _sorted_mx_hosts(domain):
+        if assume_self_hosted or _mx_is_self_hosted(domain, host):
+            add_host(host, mx_sends, f"MX {host}")
+    return addresses, notes, failed
+
+
+def _ptr_looks_generic(name, address):
+    """
+    True if a PTR name merely spells out the address, as ISP and cloud
+    defaults do (static.4.3.2.1.clients.example.net, ec2-1-2-3-4...).
+
+    Only the address pattern is tested. A list of provider domains would go
+    out of date and would flag deliberately chosen names under them.
+    """
+    if address.version == 4:
+        octets  = str(address).split('.')
+        numbers = [n.lstrip('0') or '0' for n in re.findall(r'[0-9]+', name)]
+        windows = [numbers[i:i + 4] for i in range(len(numbers) - 3)]
+        return octets in windows or octets[::-1] in windows
+    digits = address.exploded.replace(':', '')
+    packed = re.sub(r'[^0-9a-f]', '', name.lower())
+    return digits in packed or digits[::-1] in packed
+
+
+def _check_ptr(address, sends, origin):
+    """
+    Check one address. Returns (status, line). May raise DnsVerificationError.
+    """
+    where  = f"{address} [{origin}]"
+    broken = ('missing', '✗') if sends else ('warn', '⚠')
+
+    names = [r.rstrip('.').lower() for r in get_dns_records(
+        dns.reversename.from_address(str(address)).to_text(omit_final_dot=True), 'PTR')]
+    if not names:
+        return broken[0], f"{broken[1]} {where} — no PTR record"
+
+    confirmed = [name for name in names[:5] if address in _addresses_of(name)]
+    if not confirmed:
+        return broken[0], (
+            f"{broken[1]} {where} — PTR {names[0]} does not resolve back to this address")
+    if all(_ptr_looks_generic(name, address) for name in confirmed):
+        return 'warn', f"⚠ {where} — PTR {confirmed[0]} looks like a provider default"
+    return 'ok', f"✓ {where} — PTR {confirmed[0]}, confirmed"
+
+
+def check_fcrdns(domain, assume_self_hosted=False):
+    """
+    Check that mail server addresses have forward-confirmed reverse DNS: the
+    address has a PTR record, and that name resolves back to the address.
+    """
+    addresses, records, failed = _mail_addresses(domain, assume_self_hosted)
+    statuses = ['unknown'] if failed else []
+
+    for address, (sends, origin) in list(addresses.items())[:_MAX_PTR_ADDRESSES]:
+        if not address.is_global:
+            records.append(f"⚠ {address} [{origin}] — not a public address")
+            statuses.append('warn')
+            continue
+        try:
+            status, line = _check_ptr(address, sends, origin)
+        except DnsVerificationError as exc:
+            status, line = 'unknown', (
+                f"? {address} [{origin}] — could not be verified: {exc.reason}")
+        statuses.append(status)
+        records.append(line)
+    if len(addresses) > _MAX_PTR_ADDRESSES:
+        records.append(f"{len(addresses) - _MAX_PTR_ADDRESSES} further address(es) not checked")
+
+    if not statuses:
+        return (
+            ["No mail server addresses to check"],
+            "ok",
+            "No reverse DNS to check: SPF lists no single addresses, and no MX host "
+            "is inside this domain. Hosted providers manage their own reverse DNS.",
+            [],
+        )
+
+    status = max(statuses, key=lambda s: _STATUS_SEVERITY[s])
+    if status == 'ok':
+        return records, status, (
+            "Every mail server address has reverse DNS that resolves back to it."), []
+    if status == 'unknown':
+        return records, status, (
+            "No reverse DNS problems found, but some lookups failed, so the check is "
+            "incomplete."), []
+    if status == 'warn':
+        summary = ("Reverse DNS needs attention for at least one mail server address. "
+                   "Some receivers treat this as a sign of spam.")
+    else:
+        summary = ("At least one address that SPF authorises to send mail has no valid "
+                   "reverse DNS. Large receivers, including Gmail, may reject or "
+                   "throttle mail from it.")
+    return records, status, summary, [
+        "Set the PTR record where the address is managed, usually your hosting "
+        "provider's control panel, not in your own DNS zone.",
+        "Use the name the server gives in its EHLO greeting, and publish A and AAAA "
+        "records that point that name back to the same addresses.",
+        "IPv6 is often forgotten: set a PTR for the exact address the server sends "
+        "from, or stop it sending over IPv6.",
+        "Verify with: dig -x <address>, then look up A or AAAA for the name returned.",
+    ]
+
+
+# ---------------------------------------------------------------------------
 # CAA (RFC 6844 — Certification Authority Authorization)
 # ---------------------------------------------------------------------------
 
@@ -3375,8 +4507,8 @@ def check_cert_expiry(domain, extra_targets=(), discover=True,
                    f"{warn_days} days.")
     elif overall == 'unknown':
         summary = (f"No certificate problems found, but {unreachable} endpoint(s) could "
-                   "not be checked from this host. This is not evidence of a problem; "
-                   "the result is excluded from status tracking and alerting.")
+                   "not be checked from this host. This is not evidence of a problem, "
+                   "so it does not count as a change of status.")
     elif overall == 'warn':
         summary = ("One or more certificates are approaching expiry or could not be "
                    "read. Renewal may have stopped working.")
@@ -3388,6 +4520,164 @@ def check_cert_expiry(domain, extra_targets=(), discover=True,
         summary += f" {unreachable} endpoint(s) could not be checked from this host."
 
     return records, overall, summary, _dedupe(suggestions)
+
+
+# ---------------------------------------------------------------------------
+# SMTP TLS versions (--tls-probe)
+#
+# A normal connection only shows the best version both sides support, so
+# finding out whether TLS 1.0 or 1.1 is still accepted takes a second
+# connection that offers nothing newer. A well-configured server refuses it
+# and logs a handshake failure, which tools like fail2ban may count against
+# this host. That is why the check is opt-in.
+# ---------------------------------------------------------------------------
+
+def _tls_probe_context(legacy):
+    """Client context offering only TLS 1.0-1.1 if legacy, else only 1.2 and up."""
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    context.check_hostname = False
+    context.verify_mode    = ssl.CERT_NONE
+    if legacy:
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore', DeprecationWarning)
+            # OpenSSL 3 allows these versions only at security level 0.
+            context.set_ciphers('ALL:@SECLEVEL=0')
+            context.minimum_version = ssl.TLSVersion.TLSv1
+            context.maximum_version = ssl.TLSVersion.TLSv1_1
+    else:
+        context.minimum_version = ssl.TLSVersion.TLSv1_2
+    return context
+
+
+def _can_offer_legacy_tls():
+    """
+    True if the local OpenSSL is able to offer TLS 1.0 or 1.1.
+
+    Some builds have them removed. The handshake then fails on this side,
+    which must not be mistaken for the server refusing.
+    """
+    try:
+        client = _tls_probe_context(True).wrap_bio(ssl.MemoryBIO(), ssl.MemoryBIO())
+        client.do_handshake()
+    except ssl.SSLWantReadError:
+        return True             # a ClientHello was produced
+    except (ssl.SSLError, ValueError):
+        pass
+    return False
+
+
+def _probe_smtp_tls(host, legacy, port=25, timeout=10):
+    """
+    Try one STARTTLS handshake. Returns (outcome, detail):
+
+      'accepted'    — completed; detail is the TLS version
+      'refused'     — the server ended the handshake
+      'no_starttls' — STARTTLS is not offered
+      'unreachable' — no usable SMTP session, so nothing was learned
+    """
+    smtp = None
+    try:
+        smtp = smtplib.SMTP(host, port, timeout=timeout)
+        code, _ = smtp.ehlo()
+        if code != 250:
+            return 'unreachable', f"EHLO answered {code}"
+        if not smtp.has_extn('starttls'):
+            return 'no_starttls', 'STARTTLS is not offered'
+        code, reply = smtp.docmd('STARTTLS')
+        if code != 220:
+            return 'unreachable', f"STARTTLS answered {code}"
+    except (OSError, smtplib.SMTPException) as exc:
+        if smtp is not None:
+            smtp.close()
+        return 'unreachable', _sanitise_dns_value(str(exc), 120)
+
+    try:
+        with _tls_probe_context(legacy).wrap_socket(smtp.sock, server_hostname=host) as tls:
+            return 'accepted', tls.version()
+    except socket.timeout:
+        return 'unreachable', 'the TLS handshake timed out'
+    except (ssl.SSLError, ConnectionError) as exc:
+        return 'refused', _sanitise_dns_value(str(exc), 120)
+    except OSError as exc:
+        return 'unreachable', _sanitise_dns_value(str(exc), 120)
+    finally:
+        smtp.close()
+
+
+def _check_host_tls(host, can_offer_legacy):
+    """Returns (status, line) for one MX host."""
+    modern, detail = _probe_smtp_tls(host, legacy=False)
+    if modern == 'unreachable':
+        return 'unknown', f"? {host} — could not be checked: {detail}"
+    if modern == 'no_starttls':
+        return 'missing', f"✗ {host} — {detail}, so mail arrives unencrypted"
+
+    if not can_offer_legacy:
+        old, old_detail = 'unreachable', "this host's OpenSSL cannot offer them"
+    else:
+        old, old_detail = _probe_smtp_tls(host, legacy=True)
+
+    if modern == 'refused':
+        if old == 'accepted':
+            return 'missing', f"✗ {host} — supports nothing newer than {old_detail}"
+        return 'missing', f"✗ {host} — TLS 1.2 or later handshake failed: {detail}"
+    if old == 'accepted':
+        return 'warn', f"⚠ {host} — negotiates {detail}, but also accepts {old_detail}"
+    if old == 'refused':
+        return 'ok', f"✓ {host} — negotiates {detail}, refuses TLS 1.0 and 1.1"
+    return 'unknown', (
+        f"? {host} — negotiates {detail}; TLS 1.0 and 1.1 could not be tested: {old_detail}")
+
+
+def check_smtp_tls(domain, assume_self_hosted=False):
+    """
+    Check which TLS versions the domain's own MX hosts accept.
+
+    Old versions are a WARNING and not a FAIL: most senders use opportunistic
+    TLS, so one that supports nothing newer may fall back to plaintext if it is
+    refused. MX hosts run by a provider are skipped, as there is nothing the
+    domain owner can change.
+    """
+    hosts = _dedupe([host for _, host in _sorted_mx_hosts(domain)
+                     if assume_self_hosted or _mx_is_self_hosted(domain, host)])
+    if not hosts:
+        return (
+            ["No MX hosts inside this domain"],
+            "ok",
+            "No TLS versions to check: the domain has no MX hosts of its own.",
+            [],
+        )
+
+    can_offer_legacy = _can_offer_legacy_tls()
+    results  = [_check_host_tls(host, can_offer_legacy) for host in hosts[:5]]
+    records  = [line for _, line in results]
+    if len(hosts) > 5:
+        records.append(f"{len(hosts) - 5} further MX host(s) not checked")
+    status = max((s for s, _ in results), key=lambda s: _STATUS_SEVERITY[s])
+
+    if status == 'ok':
+        return records, status, "MX hosts accept TLS 1.2 or later only.", []
+    if status == 'unknown':
+        return records, status, (
+            "No TLS version problems found, but the check could not be completed from "
+            "this host."), [
+                "Outbound port 25 is often blocked. Compare from another host: openssl "
+                "s_client -starttls smtp -connect <mx host>:25"]
+    if status == 'warn':
+        return records, status, (
+            "At least one MX host still accepts TLS 1.0 or 1.1, which RFC 8996 "
+            "deprecates."), [
+                "Postfix: smtpd_tls_protocols = >=TLSv1.2 (3.6 and later), or "
+                "!SSLv2, !SSLv3, !TLSv1, !TLSv1.1 on older versions.",
+                "Check your logs first: a sender that supports nothing newer may "
+                "deliver in plaintext instead.",
+            ]
+    return records, status, (
+        "At least one MX host cannot receive mail over TLS 1.2 or later. Senders that "
+        "enforce MTA-STS or DANE will not deliver to it."), [
+            "Enable STARTTLS with TLS 1.2 and 1.3 on port 25.",
+            "Test with: openssl s_client -starttls smtp -connect <mx host>:25 -tls1_2",
+        ]
 
 
 # ---------------------------------------------------------------------------
@@ -3501,7 +4791,77 @@ def ping_healthcheck(url):
         print(f"  Warning: healthcheck ping failed: {e}", file=sys.stderr)
 
 
-def process_state(domain, results_by_key, state, ntfy_url, now, ntfy_token=None):
+# Consecutive unverified runs before saying that a check has gone blind. Higher
+# than the two runs used for degradations, because resolver faults are commoner
+# than real changes and usually clear by themselves.
+_UNVERIFIED_ALERT_RUNS = 4
+
+
+def _process_unverified(domain, results_by_key, state, ntfy_url, now, ntfy_token,
+                        alert_runs, sent):
+    """
+    Alert when checks that used to work have been unverified for alert_runs
+    consecutive runs, and again when they can be verified once more.
+
+    Without this the monitor falls silent exactly when DNSSEC breaks: expired
+    signatures make a validating resolver return SERVFAIL, which every check
+    reports as unverified.
+
+    Checks with no stored state are skipped. They have never been verified
+    from this host (outbound port 25 blocked, for example), so nothing changed.
+    A resolver fault hits most checks at once, so each event sends one message
+    covering all of them. alert_runs=0 turns this off.
+    """
+    overdue, cleared, all_blind = [], [], []
+
+    for key in sorted(DELIVERY_CRITICAL_KEYS & results_by_key.keys()):
+        prev = state['checks'].get(key)
+        if prev is None:
+            continue
+        label, _, status, _, _ = results_by_key[key]
+        if status != 'unknown':
+            if prev.pop('unverified_notified', False):
+                cleared.append(f"{label}: {_STATUS_COLOUR[status]}")
+            prev.pop('consecutive_unverified', None)
+            continue
+        prev['last_run'] = now
+        prev['consecutive_unverified'] = prev.get('consecutive_unverified', 0) + 1
+        if alert_runs and prev['consecutive_unverified'] >= alert_runs:
+            all_blind.append(label)
+            if not prev.get('unverified_notified'):
+                overdue.append((prev, label))
+
+    if overdue:
+        labels = [label for _, label in overdue]
+        informed = _notify(
+            ntfy_url, ntfy_token,
+            title=f"[UNVERIFIED] {len(all_blind)} check(s) blind - {domain}",
+            body=(
+                f"Not verifiable for at least {alert_runs} consecutive runs on "
+                f"{domain}: {', '.join(all_blind)}.\n"
+                "Changes to them will go unnoticed until this clears. Check the "
+                "resolver, then DNSSEC: expired signatures look like this."
+            ),
+            status='unknown',
+            note=f"Unverified alert: {', '.join(labels)} ({alert_runs}+ consecutive runs)",
+            sent=sent,
+        )
+        for prev, _ in overdue:
+            prev['unverified_notified'] = informed
+
+    if cleared:
+        _notify(
+            ntfy_url, ntfy_token,
+            title=f"[VERIFIED] {len(cleared)} check(s) working again - {domain}",
+            body=f"These can be verified again for {domain}:\n" + "\n".join(cleared),
+            status='ok',
+            note=f"Verified again: {', '.join(cleared)}",
+            sent=sent,
+        )
+
+
+def process_state(domain, results_by_key, state, ntfy_url, now, ntfy_token=None,
+                  unverified_alert_runs=_UNVERIFIED_ALERT_RUNS):
     """
     For each delivery-critical check, compare the current result against
     saved state and apply the notification rules:
@@ -3526,15 +4886,19 @@ def process_state(domain, results_by_key, state, ntfy_url, now, ntfy_token=None)
 
       Unverified ('unknown'):
         The check could not be completed, which says nothing about the
-        domain. Stored status and counters are left untouched (only last_run
-        advances), so an unknown run neither counts toward a degradation nor
-        ends an episode, and no first-run baseline is recorded from it.
+        domain. Stored status and degradation counters are left untouched, so
+        an unknown run neither counts toward a degradation nor ends an
+        episode, and no first-run baseline is recorded from it. A long spell
+        gets its own alert: see _process_unverified().
 
     State is updated in-place. Returns a list of human-readable strings,
     one per notification event, each stating whether it was sent, failed,
     or was not sent because no ntfy URL is configured (for terminal display).
     """
     sent = []
+
+    _process_unverified(domain, results_by_key, state, ntfy_url, now, ntfy_token,
+                        unverified_alert_runs, sent)
 
     for key in DELIVERY_CRITICAL_KEYS:
         if key not in results_by_key:
@@ -3545,8 +4909,6 @@ def process_state(domain, results_by_key, state, ntfy_url, now, ntfy_token=None)
 
         # ── Unverified: transparent to state tracking ─────────────────────
         if curr_status == 'unknown':
-            if prev is not None:
-                prev['last_run'] = now
             continue
 
         # ── First run for this check: establish baseline, no notification ──
@@ -3956,8 +5318,8 @@ def main():
     parser = argparse.ArgumentParser(
         description=(
             "Audit email-related DNS records and security policies for a domain. "
-            "Checks MX, SPF, DKIM, DMARC, MTA-STS, DNSSEC, DANE, CAA, TLS certificate "
-            "expiry, and BIMI."
+            "Checks MX, SPF, DKIM, DMARC, MTA-STS, TLS-RPT, DNSSEC, DANE, reverse DNS, "
+            "CAA, TLS certificate expiry, and BIMI."
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
@@ -4022,7 +5384,7 @@ def main():
         "--ntfy-url", default=None, metavar="URL",
         help=(
             "ntfy topic URL to receive push notifications when a "
-            "delivery-critical check (MX, SPF, DKIM, DMARC, MTA-STS, DNSSEC, DANE, CAA) "
+            "delivery-critical check (every check except BIMI) "
             "degrades from green to amber/red (confirmed over 2 consecutive runs), or "
             "recovers back to green. "
             "Example: https://ntfy.sh/your-topic"
@@ -4033,6 +5395,14 @@ def main():
         help=(
             "Bearer token for authenticating to a self-hosted ntfy instance. "
             "Not required for the public ntfy.sh service."
+        ),
+    )
+    parser.add_argument(
+        "--unverified-alert-runs", type=int, default=_UNVERIFIED_ALERT_RUNS, metavar="N",
+        help=(
+            "Send one alert when a check that used to work has been UNVERIFIED for N "
+            "consecutive runs, e.g. because of a resolver fault or expired DNSSEC "
+            f"signatures. Use 0 to disable. Default: {_UNVERIFIED_ALERT_RUNS}"
         ),
     )
     parser.add_argument(
@@ -4107,6 +5477,15 @@ def main():
         ),
     )
     parser.add_argument(
+        "--tls-probe", action="store_true",
+        help=(
+            "Also check whether your own MX hosts still accept TLS 1.0 or 1.1. Makes "
+            "up to two extra SMTP connections per host. A server that refuses old "
+            "versions logs a failed handshake each time, so allowlist this host in "
+            "fail2ban or similar first."
+        ),
+    )
+    parser.add_argument(
         "--list-providers", action="store_true",
         help=(
             "Print the mail providers recognised by the DANE check, with their known "
@@ -4151,6 +5530,7 @@ def main():
         (dkim_label,       "dkim",    lambda d: check_dkim(d, selectors=dkim_selectors)),
         ("DMARC Record",   "dmarc",   lambda d: check_dmarc(d)),
         ("MTA-STS Record", "mta_sts", lambda d: check_mta_sts(d)),
+        ("TLS-RPT Record", "tls_rpt", lambda d: check_tls_rpt(d)),
         ("DNSSEC",         "dnssec",  lambda d: check_dnssec(d)),
         ("DANE Record",    "dane",    lambda d: check_dane(
             d,
@@ -4158,6 +5538,8 @@ def main():
             assume_self_hosted=args.dane_self_hosted,
             mx_limit=max(0, args.dane_mx_limit),
         )),
+        ("Reverse DNS",    "fcrdns",  lambda d: check_fcrdns(
+            d, assume_self_hosted=args.dane_self_hosted)),
         ("CAA Record",     "caa",     lambda d: check_caa(d, permitted_cas=args.permitted_cas)),
         ("TLS Certificates", "cert_expiry", lambda d: check_cert_expiry(
             d,
@@ -4168,6 +5550,10 @@ def main():
         )),
         ("BIMI Record",    "bimi",    lambda d: check_bimi(d)),
     ]
+
+    if args.tls_probe:
+        checks.insert(-1, ("SMTP TLS Versions", "smtp_tls", lambda d: check_smtp_tls(
+            d, assume_self_hosted=args.dane_self_hosted)))
 
     # Run all checks
     results_by_key = {}
@@ -4187,6 +5573,7 @@ def main():
     notifications = process_state(
         domain, results_by_key, state, args.ntfy_url, now,
         ntfy_token=args.ntfy_token,
+        unverified_alert_runs=max(0, args.unverified_alert_runs),
     )
     state['last_run'] = now
     save_state(args.state_file, state)

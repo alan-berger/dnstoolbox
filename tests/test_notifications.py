@@ -209,3 +209,62 @@ def test_legacy_unnotified_state_still_alerts_normally(run):
     }}}
     _, _, ntfy = run(['warn'], state=legacy)
     assert kinds(ntfy) == ['ALERT']
+
+
+# ---------------------------------------------------------------------------
+# Checks that stay unverified
+# ---------------------------------------------------------------------------
+
+def _kinds(ntfy):
+    return [t.split(']')[0] + ']' for t in ntfy.titles]
+
+
+def test_persistent_unverified_alerts_once(run):
+    _, notes, ntfy = run(['ok'] + ['unknown'] * 10)
+    assert _kinds(ntfy) == ['[UNVERIFIED]']
+    assert notes[3] == [] and len(notes[4]) == 1          # 4th unverified run
+
+
+def test_short_unverified_spell_is_silent(run):
+    state, _, ntfy = run(['ok', 'unknown', 'unknown', 'unknown', 'ok', 'unknown'])
+    assert ntfy.titles == []
+    assert state['checks']['dane']['consecutive_unverified'] == 1     # restarted
+
+
+def test_verified_again_is_announced_then_can_alert_again(run):
+    _, _, ntfy = run(['ok'] + ['unknown'] * 4 + ['ok'] + ['unknown'] * 4)
+    assert _kinds(ntfy) == ['[UNVERIFIED]', '[VERIFIED]', '[UNVERIFIED]']
+
+
+def test_problem_found_after_unverified_spell_still_alerts(run):
+    _, _, ntfy = run(['ok'] + ['unknown'] * 4 + ['missing', 'missing'])
+    assert _kinds(ntfy) == ['[UNVERIFIED]', '[VERIFIED]', '[ALERT]']
+
+
+def test_unverified_spell_does_not_disturb_an_alerted_episode(run):
+    _, _, ntfy = run(['ok', 'warn', 'warn'] + ['unknown'] * 4 + ['warn', 'ok'])
+    assert _kinds(ntfy) == ['[ALERT]', '[UNVERIFIED]', '[VERIFIED]', '[RECOVERED]']
+
+
+def test_failed_unverified_send_is_retried(run):
+    _, _, ntfy = run(['ok'] + ['unknown'] * 6, ntfy=Ntfy([False, True]))
+    assert len(ntfy.titles) == 2
+
+
+def test_never_verified_check_does_not_alert(run):
+    state, _, ntfy = run(['unknown'] * 10)
+    assert ntfy.titles == []
+    assert state['checks'] == {}
+
+
+def test_unverified_alert_groups_checks_and_can_be_disabled(monkeypatch):
+    def results(status):
+        return {k: (k.upper(), [], status, '', []) for k in ('mx', 'spf', 'dnssec')}
+
+    for runs, expected in ((4, 1), (0, 0)):
+        ntfy, state = Ntfy(), {'checks': {}}
+        monkeypatch.setattr(check_dns, 'send_ntfy', ntfy)
+        for status in ['ok'] + ['unknown'] * 8:
+            check_dns.process_state('example.com', results(status), state, URL, 'now',
+                                    unverified_alert_runs=runs)
+        assert len(ntfy.titles) == expected
